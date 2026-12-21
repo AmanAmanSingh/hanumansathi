@@ -22,3 +22,5 @@ WEIGHT_TRACKING_PLAN.md
 ARCHITECTURE_REDESIGN.md
 .github/
 collection.json
+.vercel
+.env*

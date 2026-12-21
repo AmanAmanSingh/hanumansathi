@@ -1,5 +1,11 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+.git/
 .env
-.venv
-__pycache__
-.git
-tests
+.env.*
+firebasekey.json
+.ruff_cache/
+.vercel/
+.DS_Store
