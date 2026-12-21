@@ -2,6 +2,7 @@ from datetime import date
 from typing import Optional
 from uuid import UUID
 from pydantic import BaseModel
+from app.constants.user_constants import Gender, PreferredLanguage
 
 
 class User(BaseModel):
@@ -12,7 +13,10 @@ class User(BaseModel):
     name: Optional[str] = None
     phone: Optional[str] = None
     photo_url: Optional[str] = None
-    preferred_language: str = "hi-Latn"
+    preferred_language: PreferredLanguage = PreferredLanguage.HINGLISH
+    gender: Optional[Gender] = None
+    interests: list[str] = []
+    onboarding_completed: bool = False
     is_active: bool = True
     created_at: str
     updated_at: str

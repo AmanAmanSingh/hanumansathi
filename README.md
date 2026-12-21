@@ -29,7 +29,6 @@ Migration history is split into individual revisions under `migrations/versions`
 
 - `POST /api/v1/auth/session`, `GET /api/v1/auth/me`
 - `GET /api/v1/users/me`, `PATCH /api/v1/users/me`
-- `GET /api/v1/home`, `GET /api/v1/home/categories`, `GET /api/v1/home/suggestions`
 - `POST /api/v1/chat/conversations`, `GET /api/v1/chat/conversations`, `GET /api/v1/chat/conversations/{id}`, `POST /api/v1/chat/conversations/{id}/messages`
 
 Responses use the `{message, data, detail}` envelope used in IntelliCare. Chat responses include an answer, lesson, optional scripture reference, practices, and follow-up questions. The mock provider is for API integration; citations remain empty unless a retrieval provider grounds them in a source.

@@ -12,7 +12,8 @@ class UserRepository:
         with self._conn.managed_cursor() as cur:
             cur.execute(
                 """SELECT id, firebase_uid, email, name, phone, photo_url,
-                          preferred_language, is_active, created_at, updated_at
+                          preferred_language, gender, interests, onboarding_completed,
+                          is_active, created_at, updated_at
                    FROM users WHERE firebase_uid = %s""",
                 (firebase_uid,),
             )
@@ -22,7 +23,8 @@ class UserRepository:
         with self._conn.managed_cursor() as cur:
             cur.execute(
                 """SELECT id, firebase_uid, email, name, phone, photo_url,
-                          preferred_language, is_active, created_at, updated_at
+                          preferred_language, gender, interests, onboarding_completed,
+                          is_active, created_at, updated_at
                    FROM users WHERE id = %s""",
                 (str(user_id),),
             )
@@ -40,7 +42,8 @@ class UserRepository:
                      photo_url = COALESCE(EXCLUDED.photo_url, users.photo_url),
                      updated_at = NOW()
                    RETURNING id, firebase_uid, email, name, phone, photo_url,
-                             preferred_language, is_active, created_at, updated_at""",
+                             preferred_language, gender, interests, onboarding_completed,
+                             is_active, created_at, updated_at""",
                 (firebase_uid, email, name, phone, photo_url),
             )
             return cur.fetchone()
@@ -48,7 +51,7 @@ class UserRepository:
     def update_profile(self, user_id: UUID, fields: dict) -> Optional[dict]:
         if not fields:
             return self.get_by_id(user_id)
-        allowed = {"name", "preferred_language"}
+        allowed = {"name", "preferred_language", "gender", "interests", "onboarding_completed"}
         if fields.keys() - allowed:
             raise ValueError("Unsupported profile field")
         assignments = ", ".join(f"{key} = %s" for key in fields)
@@ -58,7 +61,8 @@ class UserRepository:
                 f"""UPDATE users SET {assignments}, updated_at = NOW()
                     WHERE id = %s
                     RETURNING id, firebase_uid, email, name, phone, photo_url,
-                              preferred_language, is_active, created_at, updated_at""",
+                              preferred_language, gender, interests, onboarding_completed,
+                              is_active, created_at, updated_at""",
                 values,
             )
             return cur.fetchone()

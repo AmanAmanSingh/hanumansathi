@@ -4,7 +4,9 @@ from sqlalchemy import engine_from_config, pool
 from app.config import get_settings
 
 config = context.config
-if config.config_file_name is not None:
+if config.config_file_name is not None and config.attributes.get(
+    "configure_logging", True
+):
     fileConfig(config.config_file_name)
 database_url = get_settings().DATABASE_URL
 database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
