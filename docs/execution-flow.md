@@ -86,6 +86,35 @@ flowchart TD
     M --> N[API returns {message, data, detail}]
 ```
 
+## Chat: `POST /api/v1/chat/stream` (SSE)
+
+Ownership/creation of the conversation is resolved before the stream opens, so a bad `conversation_id` returns a normal 404 instead of a broken SSE body.
+
+```mermaid
+flowchart TD
+    A[POST /api/v1/chat/stream] --> B[app/api/chat.py: stream_chat]
+    B --> C[get_current_user dependency]
+    C --> D[ChatService.resolve_conversation]
+    D --> E{conversation_id given?}
+    E -- No --> F[ChatRepository.create_conversation]
+    E -- Yes --> G[ChatRepository.get_conversation + ownership check]
+    F --> H[StreamingResponse wraps ChatService.stream_message]
+    G --> H
+    H --> I["yield SSE event: conversation {id, title}"]
+    I --> J[AIService.stream -> provider.stream]
+    J --> K["yield SSE event: chunk (repeated), nothing persisted yet"]
+    K --> L{Provider raised or zero answer?}
+    L -- Yes, no answer at all --> M["yield SSE event: error - nothing saved to DB"]
+    L -- Got an answer (full or partial/disconnected) --> N[ChatRepository.add_message role=user]
+    N --> O[ChatRepository.add_message role=assistant]
+    O --> P[ChatRepository.touch_conversation]
+    P --> Q["yield SSE event: done {user_message, assistant_message, interrupted}"]
+```
+
+User message aur assistant reply hamesha saath persist hote hain, sirf tab jab AI se kam se kam partial answer mil chuka ho — isliye DB mein kabhi aisa row nahi aata jisme sawal ho par uska jawab na ho.
+
+Conversation renaming (`PATCH /api/v1/chat/conversations/{id}`) and deletion (`DELETE .../{id}`) follow the same ownership-checked `ChatRepository` pattern as `get_conversation`; deletion relies on the existing `ON DELETE CASCADE` from `messages` to `conversations` so no separate message cleanup is needed.
+
 ## Container and database reuse
 
 `get_container()` is cached, so each repository and service is created lazily once per process. Repositories only execute SQL. Services coordinate business logic, ownership checks, and AI calls. `DBConnection.managed_cursor()` gets a pooled connection, commits successful work, rolls back failures, and returns the connection to the pool.

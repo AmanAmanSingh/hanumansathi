@@ -29,13 +29,46 @@ Migration history is split into individual revisions under `migrations/versions`
 
 - `POST /api/v1/auth/session`, `GET /api/v1/auth/me`
 - `GET /api/v1/users/me`, `PATCH /api/v1/users/me`
-- `POST /api/v1/chat/conversations`, `GET /api/v1/chat/conversations`, `GET /api/v1/chat/conversations/{id}`, `POST /api/v1/chat/conversations/{id}/messages`
+- `POST /api/v1/chat/conversations`, `GET /api/v1/chat/conversations`
+- `GET /api/v1/chat/conversations/{id}`, `PATCH /api/v1/chat/conversations/{id}` (rename), `DELETE /api/v1/chat/conversations/{id}`
+- `POST /api/v1/chat/conversations/{id}/messages` (non-streaming)
+- `POST /api/v1/chat/stream` (SSE)
 
-Responses use the `{message, data, detail}` envelope used in IntelliCare. Chat responses include an answer, lesson, optional scripture reference, practices, and follow-up questions. The mock provider is for API integration; citations remain empty unless a retrieval provider grounds them in a source.
+Responses use the `{message, data, detail}` envelope used in IntelliCare. Chat responses include an answer, lesson, optional scripture reference, practices, follow-up questions, and `is_verified_scripture` (true only when the scripture reference cites a hand-verified or retrieval-grounded source; mock general-reflection answers leave it false). The mock provider is for API integration; citations remain empty unless a retrieval provider grounds them in a source.
+
+### Streaming chat (`POST /api/v1/chat/stream`)
+
+Request body: `{"message": "...", "conversation_id": null, "category": null, "locale": null}`. `conversation_id` is optional; omitting it creates a new conversation. Requires the same `Authorization: Bearer <Firebase ID token>` header as other endpoints.
+
+Response is `text/event-stream` with these events, in order:
+- `conversation` — `{id, title, user_message}`, sent once the user's message is persisted.
+- `chunk` — `{text}`, repeated for each answer delta.
+- `done` — `{assistant_message, interrupted}`, sent once the assistant reply is persisted.
+- `error` — `{detail}`, sent instead of `done` if the AI provider fails. Already-generated chunks are not lost: if the client disconnects mid-stream, the partial answer is still persisted and `done.interrupted` is `true`.
+
+### Chat history and context
+
+For each conversation, the AI receives the system prompt, the stored summary, recent original messages, and the current question. The window aims to keep the latest 12 messages and can include more when they fit. It uses `tiktoken` for text counts and reserves room for the system prompt and reply within the 4,000 token budget.
+
+Older messages are summarized in background batches of about six and merged into a summary capped at 400 tokens. Replies use the last saved summary while that work runs. Successful batches update the summary and its message count together. Summarization keeps the original history in PostgreSQL.
+
+See the [chat API guide](docs/chat-api-guide.md) for endpoint examples and context window details.
+
+## AI provider
+
+Set `AI_PROVIDER=mock` (default) for deterministic, category-aware persona responses with simulated streaming — no external calls. Set `AI_PROVIDER=openai` plus `OPENAI_API_KEY` and `OPENAI_MODEL` to use the OpenAI Chat Completions API instead; no other code change is needed. The `openai` SDK is imported lazily, so it is never required when running in mock mode.
+
+The OpenAI provider imports the Hanuman Ji devotional persona from [answer_guidance.py](app/Prompts/answer_guidance.py). It asks for warm, personal guidance grounded in authentic incidents and a clear distinction between the assistant and Hanuman Ji.
 
 ## Prompt and AI metadata
 
-Each task-specific system prompt is kept in a separate Markdown file under `app/ai/prompts/`. The AI boundary accepts locale, category, conversation ID and recent turns, user-selected preferences, client version, timezone, safety flags, and retrieved passage/source/chunk/version identifiers. Credentials and unnecessary personal identifiers must not be passed as prompt metadata. The `Retriever` protocol provides the seam for future ingestion, embeddings, and vector search. `app/subscriptions/contracts.py` reserves a separate entitlement boundary for future plans and usage limits.
+System prompts live in [app/Prompts](app/Prompts), one Python module per scenario. Export new prompt constants from `app/Prompts/__init__.py` and import them with `from app.Prompts import ...`.
+
+The AI boundary accepts locale, category, conversation ID and recent turns, user-selected preferences, client version, timezone, safety flags, and retrieved passage/source/chunk/version identifiers. Credentials and unnecessary personal identifiers must not be passed as prompt metadata. The `Retriever` protocol provides the seam for future ingestion, embeddings, and vector search. `app/subscriptions/contracts.py` reserves a separate entitlement boundary for future plans and usage limits.
+
+### RAG scaffold (not yet wired to a live pipeline)
+
+Migration `0006_scripture_passages` adds the `vector` extension and a `scripture_passages` table (`VECTOR(1536)` embeddings, matching OpenAI's `text-embedding-3-small`/`text-embedding-ada-002` dimensions). `app/repository/scripture_repository.py` provides nearest-neighbour search and upsert; `app/ai/retriever.py` provides `NullRetriever` (current default behavior, returns no passages) and `PgVectorRetriever` (ready to activate once an embedding function and ingested content exist). Nothing calls these yet — no ingestion pipeline exists — so `AI_PROVIDER=openai` answers stay ungrounded (`is_verified_scripture=False`) until retrieval is wired in.
 
 ## Migrations
 

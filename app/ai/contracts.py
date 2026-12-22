@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -17,6 +18,8 @@ class PromptMetadata:
     category: str | None = None
     conversation_id: str | None = None
     recent_turns: tuple[dict[str, str], ...] = ()
+    # Persisted summary of the oldest messages in this conversation.
+    conversation_summary: str | None = None
     user_preferences: dict[str, str] = field(default_factory=dict)
     client_version: str | None = None
     timezone: str | None = None
@@ -31,10 +34,27 @@ class Guidance:
     scripture_reference: dict[str, str] | None
     practices: tuple[str, ...]
     follow_up_questions: tuple[str, ...]
+    # True only when scripture_reference cites a hand-verified source (or a
+    # retrieval-grounded passage). Mock/ungrounded answers must leave this False
+    # so callers can visibly distinguish verified guidance from reflection.
+    is_verified_scripture: bool = False
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    """One item from GuidanceProvider.stream(): either a text delta ("chunk")
+    or the final assembled Guidance ("final"), which always arrives last."""
+    type: str
+    text: str | None = None
+    guidance: Guidance | None = None
 
 
 class GuidanceProvider(Protocol):
     def respond(self, question: str, metadata: PromptMetadata) -> Guidance: ...
+
+    def stream(self, question: str, metadata: PromptMetadata) -> AsyncIterator[StreamEvent]: ...
+
+    def summarize(self, existing_summary: str | None, messages: list[dict[str, str]]) -> str: ...
 
 
 class Retriever(Protocol):
