@@ -113,10 +113,9 @@ SSE events (order wise):
 
 Flow: `api/chat.py` pehle `ChatService.resolve_conversation` call karta hai (naya create ya ownership check — yeh StreamingResponse shuru hone se PEHLE hota hai, isliye galat conversation_id pe clean 404 milta hai, broken stream nahi). Fir `ChatService.stream_message`:
 1. `AIService.stream` → provider se chunk-by-chunk text (abhi tak DB mein kuch save nahi hua)
-2. Stream successfully khatam hone par (ya partial answer mil chuka ho) hi `ChatRepository.add_message` do baar call hota hai — pehle role=`user`, fir role=`assistant` — taaki dono hamesha saath save hon
-3. `ChatRepository.touch_conversation` → `UPDATE conversations`
+2. A complete reply is validated, then `ChatRepository.save_turn` saves both messages and updates the conversation in one transaction.
 
-Agar AI call hi fail ho jaaye (zero answer), to `add_message` call hi nahi hota — na user ka sawal save hota hai, na assistant ka reply. Agar app/network beech mein disconnect ho jaye lekin kuch answer generate ho chuka tha, to wo partial answer user ke sawal ke saath save ho jaata hai (`interrupted: true` ke saath) — data loss nahi hota.
+Treat chunks as provisional until `done`. A cutoff, invalid response, or disconnect during generation leaves the incomplete turn unsaved.
 
 ---
 

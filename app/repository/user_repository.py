@@ -4,6 +4,11 @@ from uuid import UUID
 from app.shared.db_connection import DBConnection
 
 
+_USER_COLUMNS = """id, firebase_uid, email, name, phone, photo_url,
+    preferred_language, gender, date_of_birth, time_of_birth, place_of_birth,
+    interests, onboarding_completed, is_active, created_at, updated_at"""
+
+
 class UserRepository:
     def __init__(self, conn: DBConnection):
         self._conn = conn
@@ -11,10 +16,7 @@ class UserRepository:
     def get_by_firebase_uid(self, firebase_uid: str) -> Optional[dict]:
         with self._conn.managed_cursor() as cur:
             cur.execute(
-                """SELECT id, firebase_uid, email, name, phone, photo_url,
-                          preferred_language, gender, interests, onboarding_completed,
-                          is_active, created_at, updated_at
-                   FROM users WHERE firebase_uid = %s""",
+                f"SELECT {_USER_COLUMNS} FROM users WHERE firebase_uid = %s",
                 (firebase_uid,),
             )
             return cur.fetchone()
@@ -22,28 +24,23 @@ class UserRepository:
     def get_by_id(self, user_id: UUID) -> Optional[dict]:
         with self._conn.managed_cursor() as cur:
             cur.execute(
-                """SELECT id, firebase_uid, email, name, phone, photo_url,
-                          preferred_language, gender, interests, onboarding_completed,
-                          is_active, created_at, updated_at
-                   FROM users WHERE id = %s""",
+                f"SELECT {_USER_COLUMNS} FROM users WHERE id = %s",
                 (str(user_id),),
             )
             return cur.fetchone()
 
-    def create(self, firebase_uid: str, email: str | None, name: str | None, phone: str | None, photo_url: str | None) -> dict:
+    def create(self, firebase_uid: str, email: str | None, name: str | None, phone: str | None, photo_url: str | None) -> dict | None:
         with self._conn.managed_cursor() as cur:
             cur.execute(
-                """INSERT INTO users (firebase_uid, email, name, phone, photo_url)
+                f"""INSERT INTO users (firebase_uid, email, name, phone, photo_url)
                    VALUES (%s, %s, %s, %s, %s)
                    ON CONFLICT (firebase_uid) DO UPDATE SET
                      email = COALESCE(EXCLUDED.email, users.email),
-                     name = COALESCE(EXCLUDED.name, users.name),
                      phone = COALESCE(EXCLUDED.phone, users.phone),
                      photo_url = COALESCE(EXCLUDED.photo_url, users.photo_url),
                      updated_at = NOW()
-                   RETURNING id, firebase_uid, email, name, phone, photo_url,
-                             preferred_language, gender, interests, onboarding_completed,
-                             is_active, created_at, updated_at""",
+                   WHERE users.is_active
+                   RETURNING {_USER_COLUMNS}""",
                 (firebase_uid, email, name, phone, photo_url),
             )
             return cur.fetchone()
@@ -51,7 +48,10 @@ class UserRepository:
     def update_profile(self, user_id: UUID, fields: dict) -> Optional[dict]:
         if not fields:
             return self.get_by_id(user_id)
-        allowed = {"name", "preferred_language", "gender", "interests", "onboarding_completed"}
+        allowed = {
+            "name", "preferred_language", "gender", "interests", "onboarding_completed",
+            "date_of_birth", "time_of_birth", "place_of_birth", "email", "phone",
+        }
         if fields.keys() - allowed:
             raise ValueError("Unsupported profile field")
         assignments = ", ".join(f"{key} = %s" for key in fields)
@@ -60,9 +60,7 @@ class UserRepository:
             cur.execute(
                 f"""UPDATE users SET {assignments}, updated_at = NOW()
                     WHERE id = %s
-                    RETURNING id, firebase_uid, email, name, phone, photo_url,
-                              preferred_language, gender, interests, onboarding_completed,
-                              is_active, created_at, updated_at""",
+                    RETURNING {_USER_COLUMNS}""",
                 values,
             )
             return cur.fetchone()

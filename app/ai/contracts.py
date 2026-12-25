@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -52,7 +52,7 @@ class StreamEvent:
 class GuidanceProvider(Protocol):
     def respond(self, question: str, metadata: PromptMetadata) -> Guidance: ...
 
-    def stream(self, question: str, metadata: PromptMetadata) -> AsyncIterator[StreamEvent]: ...
+    def stream(self, question: str, metadata: PromptMetadata) -> AsyncGenerator[StreamEvent, None]: ...
 
     def summarize(self, existing_summary: str | None, messages: list[dict[str, str]]) -> str: ...
 

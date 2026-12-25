@@ -81,27 +81,47 @@ class ChatRepository:
             )
             return cur.fetchall()
 
-    def add_message(self, conversation_id: UUID, role: str, content: str,
-                    response_data: dict | None = None, metadata: dict | None = None) -> dict:
+    def save_turn(
+        self, conversation_id: UUID, user_id: UUID, content: str,
+        assistant_content: str, response_data: dict, metadata: dict, auto_title: str,
+    ) -> dict | None:
         with self._conn.managed_cursor() as cur:
-            # The summary count refers to a stable prefix. Serialize appends and
-            # timestamp each one after the last committed message in this chat.
+            # Serialize appends so the summary count refers to a stable prefix.
             cur.execute(
-                "SELECT id FROM conversations WHERE id = %s FOR NO KEY UPDATE",
-                (str(conversation_id),),
+                "SELECT title FROM conversations WHERE id = %s AND user_id = %s FOR NO KEY UPDATE",
+                (str(conversation_id), str(user_id)),
+            )
+            conversation = cur.fetchone()
+            if conversation is None:
+                return None
+            user_message = self._insert_message(cur, conversation_id, "user", content)
+            assistant_message = self._insert_message(
+                cur, conversation_id, "assistant", assistant_content, response_data, metadata,
             )
             cur.execute(
-                """INSERT INTO messages (conversation_id, role, content, response_data, metadata, created_at)
-                   VALUES (%s, %s, %s, %s, %s, GREATEST(clock_timestamp(), (
-                       SELECT MAX(created_at) + INTERVAL '1 microsecond'
-                       FROM messages WHERE conversation_id = %s
-                   )))
-                   RETURNING id, conversation_id, role, content, response_data, metadata, created_at""",
-                (str(conversation_id), role, content,
-                 Jsonb(response_data) if response_data is not None else None,
-                 Jsonb(metadata or {}), str(conversation_id)),
+                "UPDATE conversations SET title = %s, updated_at = clock_timestamp() WHERE id = %s",
+                (auto_title if conversation["title"] == "New conversation" else conversation["title"],
+                 str(conversation_id)),
             )
-            return cur.fetchone()
+            return {"user_message": user_message, "assistant_message": assistant_message}
+
+    @staticmethod
+    def _insert_message(
+        cur: Cursor, conversation_id: UUID, role: str, content: str,
+        response_data: dict | None = None, metadata: dict | None = None,
+    ) -> dict:
+        cur.execute(
+            """INSERT INTO messages (conversation_id, role, content, response_data, metadata, created_at)
+               VALUES (%s, %s, %s, %s, %s, GREATEST(clock_timestamp(), (
+                   SELECT MAX(created_at) + INTERVAL '1 microsecond'
+                   FROM messages WHERE conversation_id = %s
+               )))
+               RETURNING id, conversation_id, role, content, response_data, metadata, created_at""",
+            (str(conversation_id), role, content,
+             Jsonb(response_data) if response_data is not None else None,
+             Jsonb(metadata or {}), str(conversation_id)),
+        )
+        return cur.fetchone()
 
     def get_prompt_history(self, conversation_id: UUID, limit: int) -> dict | None:
         """Read the summary and latest unsummarized messages in one snapshot."""
@@ -128,16 +148,16 @@ class ChatRepository:
             return cur.fetchone()
 
     @contextmanager
-    def summary_session(self, conversation_id: UUID) -> Iterator[Cursor | None]:
-        """Try to claim work across processes without holding an open transaction."""
+    def summary_session(self, conversation_id: UUID) -> Iterator[Cursor]:
+        """Serialize summary workers without holding a database transaction."""
         with connect(
             get_settings().DATABASE_URL, connect_timeout=5, autocommit=True, row_factory=dict_row
         ) as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS acquired",
+                "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
                 (f"chat-summary:{conversation_id}",),
             )
-            yield cur if cur.fetchone()["acquired"] else None
+            yield cur
 
     def get_summary_state(self, cur: Cursor, conversation_id: UUID) -> dict | None:
         cur.execute(
@@ -163,14 +183,6 @@ class ChatRepository:
             (summary, new_count, str(conversation_id), previous_count),
         )
         return cur.rowcount == 1
-
-    def touch_conversation(self, conversation_id: UUID, user_id: UUID, title: str | None = None) -> None:
-        with self._conn.managed_cursor() as cur:
-            cur.execute(
-                """UPDATE conversations SET title = COALESCE(%s, title), updated_at = NOW()
-                   WHERE id = %s AND user_id = %s""",
-                (title, str(conversation_id), str(user_id)),
-            )
 
     def rename_conversation(self, conversation_id: UUID, user_id: UUID, title: str) -> Optional[dict]:
         with self._conn.managed_cursor() as cur:

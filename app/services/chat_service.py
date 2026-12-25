@@ -1,6 +1,7 @@
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 from datetime import datetime
 from threading import Lock
 from uuid import UUID
@@ -24,9 +25,46 @@ from app.services.ai_service import AIService
 logger = logging.getLogger(__name__)
 
 _summary_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-summary")
-_summary_jobs: set[UUID] = set()
+_summary_jobs: dict[UUID, tuple[int, int]] = {}
 _summary_jobs_lock = Lock()
 _MAX_SUMMARY_JOBS = 32
+
+
+def _optional_metadata(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if value and value.casefold() != "string" else None
+
+
+def _empty_reply_details() -> dict:
+    return {
+        "lesson": "",
+        "practices": [],
+        "follow_up_questions": [],
+        "scripture_reference": None,
+        "is_verified_scripture": False,
+    }
+
+
+def _serialize_message(message: dict) -> dict:
+    if message["role"] != "assistant":
+        return message
+    details = message["response_data"]
+    if not isinstance(details, dict):
+        details = {}
+    metadata = message["metadata"]
+    if isinstance(metadata, dict):
+        metadata = {
+            key: _optional_metadata(value) if key in {"locale", "category"} else value
+            for key, value in metadata.items()
+        }
+    return {
+        **message,
+        # Existing clients can still read the answer from response_data.
+        "response_data": {**details, **_empty_reply_details(), "answer": message["content"]},
+        "metadata": metadata,
+    }
 
 
 class ChatService:
@@ -37,7 +75,9 @@ class ChatService:
         self._system_tokens = count_tokens(ANSWER_GUIDANCE_PROMPT) + 64
 
     def create_conversation(self, user_id: UUID, title: str | None, category: str | None) -> dict:
-        return self.repo.create_conversation(user_id, title or "New conversation", category)
+        return self.repo.create_conversation(
+            user_id, _optional_metadata(title) or "New conversation", _optional_metadata(category),
+        )
 
     def list_conversations(self, user_id: UUID, limit: int, before=None) -> list[dict]:
         return self.repo.list_conversations(user_id, limit, before)
@@ -49,7 +89,9 @@ class ChatService:
         conversation = self.repo.get_conversation(conversation_id, user_id)
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
-        conversation["messages"] = self.repo.get_messages(conversation_id, limit, before)
+        conversation["messages"] = [
+            _serialize_message(message) for message in self.repo.get_messages(conversation_id, limit, before)
+        ]
         return conversation
 
     def resolve_conversation(self, user_id: UUID, conversation_id: UUID | None, category: str | None) -> dict:
@@ -98,58 +140,67 @@ class ChatService:
         for message in reversed(history["messages"]):
             cost = count_tokens(message["content"]) + MESSAGE_OVERHEAD_TOKENS
             if cost > budget:
+                if recent and message["role"] == "user" and recent[-1]["role"] == "assistant":
+                    recent.pop()
                 break
             recent.append(message)
             budget -= cost
 
         covered = history["summary_message_count"]
-        pending = history["message_count"] - covered
-        overflow = pending - len(recent)
-        aged_out = max(0, pending - RECENT_MESSAGES)
-        # With room in the prompt, wait until a full batch is older than the
-        # recent window. Under pressure, compact earlier and keep originals in DB.
-        batch_target = (max(0, aged_out - 1) // SUMMARY_BATCH_SIZE) * SUMMARY_BATCH_SIZE
-        eligible = max(aged_out, overflow)
+        total = history["message_count"]
+        eligible = max(0, total - RECENT_MESSAGES)
+        overflow = total - covered - len(recent)
+        # The incoming message is separate from this stored history. At M19,
+        # 18 stored messages leave six eligible. Count from the start of the
+        # thread so an early partial batch does not shift later boundaries.
+        target = (eligible // SUMMARY_BATCH_SIZE) * SUMMARY_BATCH_SIZE
         if overflow > 0:
-            batch_target = max(batch_target, overflow, min(SUMMARY_BATCH_SIZE, eligible))
-        if batch_target > 0:
-            self._enqueue_summary(conversation_id, covered + batch_target, covered + eligible)
+            early_target = min(eligible, covered + max(SUMMARY_BATCH_SIZE, overflow))
+            target = max(target, early_target)
+        if target > covered:
+            self._enqueue_summary(conversation_id, target, eligible)
 
         return summary or None, tuple(reversed(recent))
 
     def _enqueue_summary(self, conversation_id: UUID, target: int, eligible: int) -> None:
         with _summary_jobs_lock:
-            if conversation_id in _summary_jobs or len(_summary_jobs) >= _MAX_SUMMARY_JOBS:
+            queued = _summary_jobs.get(conversation_id)
+            if queued is not None:
+                _summary_jobs[conversation_id] = (max(target, queued[0]), max(eligible, queued[1]))
                 return
-            _summary_jobs.add(conversation_id)
+            if len(_summary_jobs) >= _MAX_SUMMARY_JOBS:
+                return
+            _summary_jobs[conversation_id] = (target, eligible)
             try:
-                _summary_executor.submit(self._run_summary_job, conversation_id, target, eligible)
+                _summary_executor.submit(self._run_summary_job, conversation_id)
             except RuntimeError:
-                _summary_jobs.discard(conversation_id)
+                del _summary_jobs[conversation_id]
                 logger.warning("Could not queue summary for conversation %s", conversation_id)
 
-    def _run_summary_job(self, conversation_id: UUID, target: int, eligible: int) -> None:
-        try:
-            self.summarize_history(conversation_id, target, eligible)
-        except Exception as exc:
-            logger.warning("Summary failed for conversation %s (%s)", conversation_id, type(exc).__name__)
-        finally:
+    def _run_summary_job(self, conversation_id: UUID) -> None:
+        while True:
             with _summary_jobs_lock:
-                _summary_jobs.discard(conversation_id)
+                target, eligible = _summary_jobs[conversation_id]
+            try:
+                self.summarize_history(conversation_id, target, eligible)
+            except Exception as exc:
+                logger.warning("Summary failed for conversation %s (%s)", conversation_id, type(exc).__name__)
+            with _summary_jobs_lock:
+                if _summary_jobs[conversation_id] == (target, eligible):
+                    del _summary_jobs[conversation_id]
+                    return
 
     def summarize_history(self, conversation_id: UUID, target: int, eligible: int) -> None:
         """Process a claimed history prefix. A durable worker can call this with the same job data."""
         target = min(target, eligible)
         with self.repo.summary_session(conversation_id) as cur:
-            if cur is None:
-                return
             state = self.repo.get_summary_state(cur, conversation_id)
             if state is None:
                 return
             summary = state["summary"]
             covered = state["summary_message_count"]
             while covered < target:
-                size = min(SUMMARY_BATCH_SIZE, max(2, target - covered), eligible - covered)
+                size = min(SUMMARY_BATCH_SIZE, target - covered)
                 messages = self.repo.get_messages_range(cur, conversation_id, covered, size + 1)
                 if len(messages) < size:
                     return
@@ -159,11 +210,9 @@ class ChatService:
                     and messages[size - 1]["role"] == "user"
                     and messages[size]["role"] == "assistant"
                 ):
-                    if covered + size < eligible:
-                        size += 1
-                    elif size > 1:
-                        size -= 1
-                        target = covered + size
+                    size -= 1
+                    if size == 0:
+                        return  # Leave this exchange intact until more history ages out.
 
                 updated = self.ai_service.summarize(summary, messages[:size])
                 updated = trim_to_tokens(updated.strip(), MAX_SUMMARY_TOKENS)
@@ -174,104 +223,78 @@ class ChatService:
                 summary = updated
                 covered += size
 
+    def _prompt_metadata(
+        self, conversation: dict, user: dict, content: str,
+        category: str | None, locale: str | None,
+    ) -> PromptMetadata:
+        summary, recent = self._prepare_history(conversation["id"], content)
+        return PromptMetadata(
+            locale=_optional_metadata(locale) or _optional_metadata(user.get("preferred_language")) or "hi-Latn",
+            category=_optional_metadata(category) or _optional_metadata(conversation.get("category")),
+            conversation_id=str(conversation["id"]),
+            recent_turns=recent,
+            conversation_summary=summary,
+        )
+
+    def _save_reply(
+        self, conversation_id: UUID, user_id: UUID, content: str,
+        reply: dict, metadata: PromptMetadata, *, streamed: bool = False,
+    ) -> dict:
+        message_metadata: dict[str, str | bool | None] = {
+            "locale": metadata.locale, "category": metadata.category, "provider": get_settings().AI_PROVIDER,
+        }
+        if streamed:
+            message_metadata["interrupted"] = False
+        title = content[:157] + ("..." if len(content) > 157 else "")
+        turn = self.repo.save_turn(
+            conversation_id, user_id, content, reply["answer"], _empty_reply_details(), message_metadata, title,
+        )
+        if turn is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        return {**turn, "assistant_message": _serialize_message(turn["assistant_message"])}
+
     def send_message(self, conversation_id: UUID, user: dict, body) -> dict:
         conversation = self.repo.get_conversation(conversation_id, user["id"])
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
-        summary, recent = self._prepare_history(conversation_id, body.content)
-        user_message = self.repo.add_message(conversation_id, "user", body.content)
-        metadata = PromptMetadata(
-            locale=body.locale or user.get("preferred_language", "hi-Latn"),
-            category=body.category or conversation.get("category"),
-            conversation_id=str(conversation_id),
-            recent_turns=recent,
-            conversation_summary=summary,
-        )
-        response_data = self._respond_safely(body.content, metadata)
-        assistant_message = self.repo.add_message(
-            conversation_id, "assistant", response_data["answer"], response_data,
-            {"locale": metadata.locale, "category": metadata.category, "provider": get_settings().AI_PROVIDER},
-        )
-        title = None
-        if conversation["title"] == "New conversation":
-            title = body.content[:157] + ("..." if len(body.content) > 157 else "")
-        self.repo.touch_conversation(conversation_id, user["id"], title)
-        return {"user_message": user_message, "assistant_message": assistant_message}
+        metadata = self._prompt_metadata(conversation, user, body.content, body.category, body.locale)
+        reply = self._respond_safely(body.content, metadata)
+        return self._save_reply(conversation_id, user["id"], body.content, reply, metadata)
 
     async def stream_message(
         self, conversation: dict, user: dict, content: str,
         category: str | None, locale: str | None,
         is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncGenerator[dict, None]:
-        """Streams the AI reply chunk by chunk, then persists the user message
-        and the completed assistant message together, only once an answer
-        actually exists. On failure, nothing is persisted - no orphan question
-        with no reply. Yields {"event": ..., "data": ...} for the API layer to
-        format as SSE frames. Never raises: AI failures are surfaced as an
-        "error" event so the SSE stream stays well-formed."""
+        """Stream answer text and commit the turn after receiving a complete reply."""
         conversation_id = conversation["id"]
         yield {
             "event": "conversation",
             "data": {"id": str(conversation_id), "title": conversation["title"]},
         }
 
-        # Fetched before persisting the current question, so it isn't duplicated
-        # below where `content` is appended as the latest turn.
-        summary, recent = await run_in_threadpool(self._prepare_history, conversation_id, content)
-        metadata = PromptMetadata(
-            locale=locale or user.get("preferred_language", "hi-Latn"),
-            category=category or conversation.get("category"),
-            conversation_id=str(conversation_id),
-            recent_turns=recent,
-            conversation_summary=summary,
-        )
-
-        chunks: list[str] = []
-        final_payload: dict | None = None
-        interrupted = False
         try:
-            async for event in self.ai_service.stream(content, metadata):
-                if is_disconnected is not None and await is_disconnected():
-                    interrupted = True
-                    break
-                if event["type"] == "chunk":
-                    chunks.append(event["text"])
-                    yield {"event": "chunk", "data": {"text": event["text"]}}
-                else:
-                    final_payload = event["data"]
-        except Exception:
-            logger.exception("AI streaming failed for conversation %s", conversation_id)
-            yield {"event": "error", "data": {"detail": "AI guidance is temporarily unavailable. Please try again."}}
-            return
-
-        answer_text = (final_payload or {}).get("answer") or "".join(chunks)
-        if not answer_text:
-            yield {"event": "error", "data": {"detail": "AI guidance is temporarily unavailable. Please try again."}}
-            return
-
-        response_data = final_payload or {
-            "answer": answer_text, "lesson": "", "scripture_reference": None,
-            "practices": [], "follow_up_questions": [], "is_verified_scripture": False,
-        }
-
-        def persist_reply() -> tuple[dict, dict]:
-            user_message = self.repo.add_message(conversation_id, "user", content)
-            assistant_message = self.repo.add_message(
-                conversation_id, "assistant", answer_text, response_data,
-                {
-                    "locale": metadata.locale, "category": metadata.category,
-                    "provider": get_settings().AI_PROVIDER, "interrupted": interrupted,
-                },
+            metadata = await run_in_threadpool(self._prompt_metadata, conversation, user, content, category, locale)
+            final_payload = None
+            async with aclosing(self.ai_service.stream(content, metadata)) as events:
+                async for event in events:
+                    if is_disconnected is not None and await is_disconnected():
+                        return
+                    if event["type"] == "chunk":
+                        yield {"event": "chunk", "data": {"text": event["text"]}}
+                    else:
+                        final_payload = event["data"]
+            if not final_payload or not final_payload["answer"].strip():
+                raise RuntimeError("AI stream ended without a complete reply")
+            turn = await run_in_threadpool(
+                self._save_reply, conversation_id, user["id"], content, final_payload, metadata, streamed=True,
             )
-            title = None
-            if conversation["title"] == "New conversation":
-                title = content[:157] + ("..." if len(content) > 157 else "")
-            self.repo.touch_conversation(conversation_id, user["id"], title)
-            return user_message, assistant_message
-
-        user_message, assistant_message = await run_in_threadpool(persist_reply)
+        except Exception:
+            logger.exception("Chat stream failed for conversation %s", conversation_id)
+            yield {"event": "error", "data": {"detail": "Could not complete the chat reply. Please try again."}}
+            return
 
         yield {
             "event": "done",
-            "data": {"user_message": user_message, "assistant_message": assistant_message, "interrupted": interrupted},
+            "data": {**turn, "interrupted": False},
         }

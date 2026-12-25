@@ -2,6 +2,8 @@
 OpenAI-backed provider that activates only when AI_PROVIDER=openai."""
 import asyncio
 import logging
+from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic_core import from_json
 from app.Prompts import ANSWER_GUIDANCE_PROMPT, CONVERSATION_SUMMARY_PROMPT
 from app.ai.contracts import Guidance, GuidanceProvider, PromptMetadata, StreamEvent
 from app.ai.history import MAX_SUMMARY_TOKENS, trim_to_tokens
@@ -17,59 +19,49 @@ _CATEGORY_CONTENT: dict[str, dict[str, dict]] = {
     "stress": {
         "en": {
             "answer": (
-                "When Hanuman Ji forgot his own strength, it was Jambavan who reminded him: "
-                "'Kavan so kaj kathin jag mahi, jo nahin hoi tat tumhare pahin' - there is no "
-                "task in this world too hard for you. Hanuman Ji had let self-doubt bury his "
-                "power until someone reflected it back to him. You may be doing the same with "
-                "your stress right now, carrying a weight that feels unbearable only because "
-                "you've forgotten what you're capable of. Take one small step today, the way "
-                "Hanuman Ji took his first leap toward Lanka once he remembered who he was."
+                "In the Valmiki Ramayana, Jambavan reminds Hanuman Ji of his strength before "
+                "the leap to Lanka. One way to read that scene is as a reminder that stress "
+                "can make it hard to see the strengths we still have. Think of a difficult "
+                "day you got through, and choose one small step that helped then."
             ),
             "lesson": "What feels unbearable is often just forgotten strength waiting to be remembered.",
         },
         "hi": {
             "answer": (
-                "Jab Hanuman Ji khud ki shakti bhool gaye the, tab Jambavan ne unhe yaad "
-                "dilaya: 'Kavan so kaj kathin jag mahi, jo nahin hoi tat tumhare pahin' - is "
-                "sansar mein aisa koi kaam nahi jo aapke liye kathin ho. Hanuman Ji ne apni "
-                "shakti ko bhula diya tha jab tak kisi aur ne unhe yaad nahi dilaya. Shayad aap "
-                "bhi apne stress ke saath aisa hi kar rahe hain - ek bojh utha rahe hain jo "
-                "sirf isliye asahya lagta hai kyunki aap bhool gaye hain ki aap kitne saksham "
-                "hain. Aaj ek chhota kadam uthaiye, jaise Hanuman Ji ne apni shakti yaad aane "
-                "ke baad Lanka ki taraf apni pehli chhalaang li thi."
+                "Valmiki Ramayana mein, Lanka ki chhalaang se pehle Jambavan Hanuman Ji ko "
+                "unki shakti yaad dilate hain. Is ghatna se ek seekh milti hai: stress mein "
+                "kabhi kabhi apni kshamata dikhna mushkil ho jaata hai. Kisi aise din ko yaad "
+                "kijiye jo mushkil tha aur jise aapne sambhala. Aaj usi se ek chhota kadam chuniye."
             ),
             "lesson": "Jo bojh asahya lagta hai, woh aksar bhuli hui shakti hoti hai jise yaad karna baaki hai.",
         },
         "scripture_reference": {
-            "source": "Ramayana - Kishkindha Kanda / Hanuman Chalisa",
-            "reference": "Jambavan reminding Hanuman Ji of his forgotten powers before the crossing to Lanka; Hanuman Chalisa verse 'Kavan so kaj kathin jag mahi...'",
+            "source": "Valmiki Ramayana - Kishkindha Kanda",
+            "reference": "Sarga 66, where Jambavan reminds Hanuman Ji of his strength before the ocean crossing",
         },
     },
     "fear": {
         "en": {
             "answer": (
-                "Hanuman Ji crossed an entire ocean and walked through burning Lanka without "
-                "turning back, yet the Ramayana never shows him as fearless by nature - he "
-                "moved forward because his devotion was bigger than his fear. Fear doesn't "
-                "disappear before courage; courage is choosing the next right action while "
-                "the fear is still there. Name what scares you honestly, then take the "
-                "smallest step forward anyway."
+                "The Sundara Kanda recounts Hanuman Ji crossing the ocean to reach Lanka. "
+                "A devotional reading is that service can give us a reason to move forward "
+                "when we're afraid. Name what scares you honestly, then choose the smallest "
+                "step you feel able to take."
             ),
             "lesson": "Courage isn't the absence of fear; it's devotion to the task outweighing it.",
         },
         "hi": {
             "answer": (
-                "Hanuman Ji ne pura samudra paar kiya aur jalti Lanka mein bina peeche dekhe "
-                "chale, lekin Ramayana unhe swabhaav se nirbhay nahi dikhati - woh isliye aage "
-                "badhe kyunki unki bhakti unke dar se badi thi. Dar sahas se pehle khatam nahi "
-                "hota; sahas yeh hai ki dar ke hote hue bhi sahi agla kadam chunein. Apne dar "
-                "ko imandaari se pehchaniye, phir bhi ek chhota kadam aage badhaiye."
+                "Sundara Kanda mein Hanuman Ji samudra paar karke Lanka pahunchte hain. "
+                "Bhakti ki nazar se is ghatna ki ek seekh hai: seva ka bhaav dar ke beech "
+                "bhi humein aage badhne ki wajah de sakta hai. Apne dar ko imandaari se "
+                "pehchaniye aur ek aisa chhota kadam chuniye jo aap aaj le sakein."
             ),
             "lesson": "Sahas dar ka na hona nahi hai; yeh seva ka dar se bada ho jaana hai.",
         },
         "scripture_reference": {
             "source": "Ramayana - Sundara Kanda",
-            "reference": "Hanuman Ji's crossing of the ocean and passage through Lanka to find Sita Ji",
+            "reference": "Sarga 1, Hanuman Ji's leap across the ocean toward Lanka",
         },
     },
     "confidence": {
@@ -258,6 +250,18 @@ class MockGuidanceProvider(GuidanceProvider):
         return trim_to_tokens(excerpt, MAX_SUMMARY_TOKENS)
 
 
+class _GuidanceOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    answer: str
+
+
+_GUIDANCE_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {"name": "guidance", "strict": True, "schema": _GuidanceOutput.model_json_schema()},
+}
+
+
 class OpenAIGuidanceProvider(GuidanceProvider):
     """LLM-backed provider used when AI_PROVIDER=openai. The `openai` SDK is
     imported lazily so AI_PROVIDER=mock never requires it to be installed."""
@@ -272,7 +276,15 @@ class OpenAIGuidanceProvider(GuidanceProvider):
         self._client = OpenAI(api_key=settings.OPENAI_API_KEY, timeout=timeout)
         self._async_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY, timeout=timeout)
         self._model = settings.OPENAI_MODEL
-        self._max_tokens = settings.OPENAI_MAX_TOKENS
+        self._is_luna = self._model == "gpt-6-luna" or self._model.startswith("gpt-6-luna-")
+        self._reply_options = {
+            "model": self._model,
+            "response_format": _GUIDANCE_RESPONSE_FORMAT,
+            "max_completion_tokens": settings.OPENAI_MAX_TOKENS,
+        }
+        if self._is_luna:
+            # Luna's reasoning also spends the completion budget.
+            self._reply_options["extra_body"] = {"reasoning_effort": "low"}
 
     def _build_messages(self, question: str, metadata: PromptMetadata) -> list[dict]:
         language = (
@@ -281,68 +293,96 @@ class OpenAIGuidanceProvider(GuidanceProvider):
             else "English"
         )
         context_lines = [ANSWER_GUIDANCE_PROMPT, f"Response language: {language}"]
-        if metadata.conversation_summary:
-            context_lines.append(f"Summary of earlier messages in this chat: {metadata.conversation_summary}")
         if metadata.retrieved_passages:
             context_lines.append("Retrieved passages:")
             for passage in metadata.retrieved_passages:
                 context_lines.append(f"- [{passage.source_title}] {passage.passage_id}")
         messages = [{"role": "system", "content": "\n".join(context_lines)}]
+        if metadata.conversation_summary:
+            messages.append({
+                "role": "user",
+                "content": f"Summary of earlier messages in this chat: {metadata.conversation_summary}",
+            })
         for turn in metadata.recent_turns:
             role = "assistant" if turn["role"] == "assistant" else "user"
             messages.append({"role": role, "content": turn["content"]})
         messages.append({"role": "user", "content": question})
         return messages
 
+    @staticmethod
+    def _complete_guidance(content: str, finish_reason: str | None, refusal: str) -> Guidance:
+        if finish_reason != "stop":
+            raise RuntimeError(f"OpenAI reply did not finish normally (finish_reason={finish_reason})")
+        if refusal.strip():
+            return Guidance(answer=refusal, lesson="", scripture_reference=None, practices=(), follow_up_questions=())
+        try:
+            output = _GuidanceOutput.model_validate_json(content)
+        except ValidationError:
+            raise RuntimeError("OpenAI returned invalid guidance JSON") from None
+        if not output.answer.strip():
+            raise RuntimeError("OpenAI returned an empty answer")
+        return Guidance(
+            answer=output.answer, lesson="", scripture_reference=None, practices=(), follow_up_questions=(),
+        )
+
     def respond(self, question: str, metadata: PromptMetadata) -> Guidance:
         from openai import OpenAIError
 
         try:
             completion = self._client.chat.completions.create(
-                model=self._model,
                 messages=self._build_messages(question, metadata),
-                max_completion_tokens=self._max_tokens,
+                **self._reply_options,
             )
         except OpenAIError as exc:
             logger.error("OpenAI respond() failed: %s", type(exc).__name__)
             raise RuntimeError("AI guidance is temporarily unavailable") from exc
-        answer = completion.choices[0].message.content or ""
-        # Structured lesson/practices/scripture_reference extraction is a future
-        # enhancement; until retrieval grounds a citation, leave it unverified.
-        return Guidance(
-            answer=answer, lesson="", scripture_reference=None,
-            practices=(), follow_up_questions=(), is_verified_scripture=False,
+        if not completion.choices:
+            raise RuntimeError("OpenAI returned no completion choices")
+        choice = completion.choices[0]
+        return self._complete_guidance(
+            choice.message.content or "", choice.finish_reason, choice.message.refusal or "",
         )
 
     async def stream(self, question: str, metadata: PromptMetadata):
         from openai import OpenAIError
 
-        chunks: list[str] = []
+        content = ""
+        refusal = ""
+        sent_answer = ""
+        finish_reason = None
         try:
             completion_stream = await self._async_client.chat.completions.create(
-                model=self._model,
                 messages=self._build_messages(question, metadata),
-                max_completion_tokens=self._max_tokens,
                 stream=True,
+                **self._reply_options,
             )
-            async for chunk in completion_stream:
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    chunks.append(delta)
-                    yield StreamEvent(type="chunk", text=delta)
+            async with completion_stream:
+                async for chunk in completion_stream:
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    finish_reason = choice.finish_reason or finish_reason
+                    refusal += choice.delta.refusal or ""
+                    if not choice.delta.content or refusal:
+                        continue
+                    content += choice.delta.content
+                    try:
+                        partial = from_json(content, allow_partial="trailing-strings")
+                    except ValueError:
+                        continue  # Full JSON is validated after the terminal chunk.
+                    answer = partial.get("answer") if isinstance(partial, dict) else None
+                    if isinstance(answer, str) and answer.startswith(sent_answer) and answer != sent_answer:
+                        delta = answer[len(sent_answer):]
+                        sent_answer = answer
+                        yield StreamEvent(type="chunk", text=delta)
         except OpenAIError as exc:
             logger.error("OpenAI stream() failed: %s", type(exc).__name__)
-            if not chunks:
-                raise RuntimeError("AI guidance is temporarily unavailable") from exc
-            # Partial answer already streamed to the client; surface it as the
-            # final guidance instead of losing the partial reply.
-        answer = "".join(chunks)
-        guidance = Guidance(
-            answer=answer, lesson="", scripture_reference=None,
-            practices=(), follow_up_questions=(), is_verified_scripture=False,
-        )
+            raise RuntimeError("AI guidance is temporarily unavailable") from exc
+        guidance = self._complete_guidance(content, finish_reason, refusal)
+        if not guidance.answer.startswith(sent_answer):
+            raise RuntimeError("OpenAI final answer did not match the streamed text")
+        if len(guidance.answer) > len(sent_answer):
+            yield StreamEvent(type="chunk", text=guidance.answer[len(sent_answer):])
         yield StreamEvent(type="final", guidance=guidance)
 
     def summarize(self, existing_summary: str | None, messages: list[dict[str, str]]) -> str:
@@ -355,11 +395,24 @@ class OpenAIGuidanceProvider(GuidanceProvider):
                 {"role": "user", "content": context},
             ],
             max_completion_tokens=MAX_SUMMARY_TOKENS,
+            extra_body={"reasoning_effort": "none"} if self._is_luna else None,
         )
         choice = completion.choices[0]
         summary = choice.message.content
         if choice.finish_reason != "stop" or not summary or not summary.strip():
             raise RuntimeError("OpenAI did not return a complete conversation summary")
+        summary = summary.strip()
+        concern_prefix = "Original concern: "
+        previous_concern = (existing_summary or "").partition("\n")[0].strip()
+        concern = summary.partition("\n")[0].strip()
+        if not concern.startswith(concern_prefix) or not concern.removeprefix(concern_prefix).strip():
+            raise RuntimeError("OpenAI summary is missing the original concern line")
+        if (
+            previous_concern.startswith(concern_prefix)
+            and previous_concern.rstrip(".") != f"{concern_prefix}Not stated"
+            and concern != previous_concern
+        ):
+            raise RuntimeError("OpenAI summary changed the original concern")
         return summary
 
 

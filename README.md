@@ -13,14 +13,14 @@ For local testing, set `FIREBASE_WEB_API_KEY` to the Firebase project's Web API 
 ## Local development
 python3 -m venv venv
 source venv/bin/activate
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --reload-dir app --reload-dir migrations
 
 
 1. Create and activate a virtual environment, then run `pip install -r requirements.txt`.
 2. Copy `.env.example` to `.env` and set `DATABASE_URL` plus Firebase credentials.
 3. Start PostgreSQL with `docker compose up -d postgres`.
 4. Apply the schema with `alembic upgrade head` or allow development startup to apply revisions.
-5. Start FastAPI from this directory with `uvicorn app.main:app --reload`.
+5. Start FastAPI from this directory with `uvicorn app.main:app --reload --reload-dir app --reload-dir migrations`.
 6. Browse `/docs`; liveness is `/health`.
 
 Migration history is split into individual revisions under `migrations/versions`. PostgreSQL advisory locking prevents two startup workers from applying revisions concurrently. In production, set `AUTO_MIGRATE=false` and run `alembic upgrade head` once as a deployment step before launching workers. Upgrades never drop or reset existing data.
@@ -34,17 +34,21 @@ Migration history is split into individual revisions under `migrations/versions`
 - `POST /api/v1/chat/conversations/{id}/messages` (non-streaming)
 - `POST /api/v1/chat/stream` (SSE)
 
-Responses use the `{message, data, detail}` envelope used in IntelliCare. Chat responses include an answer, lesson, optional scripture reference, practices, follow-up questions, and `is_verified_scripture` (true only when the scripture reference cites a hand-verified or retrieval-grounded source; mock general-reflection answers leave it false). The mock provider is for API integration; citations remain empty unless a retrieval provider grounds them in a source.
+Profile PATCH accepts `full_name` (legacy `name`), `gender`, `date_of_birth` (`YYYY-MM-DD`), `time_of_birth` (`HH:mm`), `place_of_birth`, `mobile_number` (legacy `phone`, international E.164), `email`, and the existing onboarding fields. Omit a field to preserve it. `null` clears nullable profile fields, without removing a Firebase login identifier.
+
+To add or change a contact, use Firebase email verification or phone OTP and link/update the credential on the same Firebase user in iOS. Refresh the ID token, then call the profile PATCH or `/api/v1/auth/session` to sync the verified contact. Profile responses include `email_verified` and `mobile_number_verified`; an existing unverified contact is not marked verified. A later auth session can restore the verified Firebase contact after its local copy has been cleared.
+
+Responses use the `{message, data, detail}` envelope used in IntelliCare. OpenAI generates the conversational answer. The API keeps `lesson`, `practices`, `follow_up_questions`, `scripture_reference`, and `is_verified_scripture` with empty or false defaults. The answer is stored in the message's `content` and exposed as `response_data.answer` for existing clients.
 
 ### Streaming chat (`POST /api/v1/chat/stream`)
 
 Request body: `{"message": "...", "conversation_id": null, "category": null, "locale": null}`. `conversation_id` is optional; omitting it creates a new conversation. Requires the same `Authorization: Bearer <Firebase ID token>` header as other endpoints.
 
 Response is `text/event-stream` with these events, in order:
-- `conversation` — `{id, title, user_message}`, sent once the user's message is persisted.
+- `conversation` — `{id, title}`, sent when the conversation is resolved.
 - `chunk` — `{text}`, repeated for each answer delta.
-- `done` — `{assistant_message, interrupted}`, sent once the assistant reply is persisted.
-- `error` — `{detail}`, sent instead of `done` if the AI provider fails. Already-generated chunks are not lost: if the client disconnects mid-stream, the partial answer is still persisted and `done.interrupted` is `true`.
+- `done` — `{user_message, assistant_message, interrupted}`, sent once both messages are committed. A completed turn has `interrupted: false`.
+- `error` — `{detail}`, sent if generation or persistence fails. Treat streamed chunks as provisional until `done`. An incomplete reply is never saved as a completed turn.
 
 ### Chat history and context
 

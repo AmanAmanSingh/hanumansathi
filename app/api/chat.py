@@ -1,4 +1,5 @@
 import json
+from contextlib import aclosing
 from datetime import datetime
 from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
@@ -84,11 +85,12 @@ async def stream_chat(request: Request, body: ChatStreamDTO, user: dict = Depend
     )
 
     async def event_source():
-        async for event in service.stream_message(
+        async with aclosing(service.stream_message(
             conversation, user, body.message, body.category, body.locale,
             is_disconnected=request.is_disconnected,
-        ):
-            yield _sse_frame(event["event"], event["data"])
+        )) as events:
+            async for event in events:
+                yield _sse_frame(event["event"], event["data"])
 
     return StreamingResponse(
         event_source(),

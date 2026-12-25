@@ -103,15 +103,13 @@ flowchart TD
     H --> I["yield SSE event: conversation {id, title}"]
     I --> J[AIService.stream -> provider.stream]
     J --> K["yield SSE event: chunk (repeated), nothing persisted yet"]
-    K --> L{Provider raised or zero answer?}
-    L -- Yes, no answer at all --> M["yield SSE event: error - nothing saved to DB"]
-    L -- Got an answer (full or partial/disconnected) --> N[ChatRepository.add_message role=user]
-    N --> O[ChatRepository.add_message role=assistant]
-    O --> P[ChatRepository.touch_conversation]
+    K --> L{Reply finished and validated?}
+    L -- No, stream failed --> M["yield SSE event: error"]
+    L -- Yes --> P[ChatRepository.save_turn commits both messages]
     P --> Q["yield SSE event: done {user_message, assistant_message, interrupted}"]
 ```
 
-User message aur assistant reply hamesha saath persist hote hain, sirf tab jab AI se kam se kam partial answer mil chuka ho — isliye DB mein kabhi aisa row nahi aata jisme sawal ho par uska jawab na ho.
+Both messages commit together after a complete reply. If persistence fails, the transaction rolls back and the stream emits `error`.
 
 Conversation renaming (`PATCH /api/v1/chat/conversations/{id}`) and deletion (`DELETE .../{id}`) follow the same ownership-checked `ChatRepository` pattern as `get_conversation`; deletion relies on the existing `ON DELETE CASCADE` from `messages` to `conversations` so no separate message cleanup is needed.
 

@@ -2,11 +2,11 @@
 import base64
 import json
 import logging
-from functools import lru_cache
 import firebase_admin
-from firebase_admin import auth, credentials
+from firebase_admin import auth, credentials, exceptions
 from fastapi import HTTPException
 from app.config import get_settings
+from app.models.user import VerifiedContacts, serialize_profile
 from app.repository.user_repository import UserRepository
 
 logger = logging.getLogger(__name__)
@@ -46,21 +46,51 @@ class AuthService:
             logger.info("Firebase token rejected (%s)", type(exc).__name__)
             raise HTTPException(status_code=401, detail="Invalid or expired Firebase ID token") from exc
 
-    def get_current_user(self, authorization: str) -> dict:
+    @staticmethod
+    def _verified_contacts(decoded: dict, *, current: bool = False) -> VerifiedContacts:
+        if current:
+            # Account linking and identifier changes may be newer than this ID token.
+            try:
+                account = auth.get_user(decoded["uid"])
+            except auth.UserNotFoundError as exc:
+                raise HTTPException(status_code=401, detail="Firebase account not found") from exc
+            except exceptions.FirebaseError as exc:
+                logger.warning("Firebase account lookup failed (%s)", type(exc).__name__)
+                raise HTTPException(status_code=503, detail="Could not verify contact details with Firebase") from exc
+            if account.disabled:
+                raise HTTPException(status_code=403, detail="Account is disabled")
+            return VerifiedContacts(
+                email=account.email if account.email_verified else None,
+                mobile_number=account.phone_number,
+            )
+        # These claims are trusted only after Firebase verifies the ID token.
+        return VerifiedContacts(
+            email=decoded.get("email") if decoded.get("email_verified") is True else None,
+            mobile_number=decoded.get("phone_number"),
+        )
+
+    def get_current_user_with_contacts(
+        self, authorization: str, *, current_contacts: bool = False,
+    ) -> tuple[dict, VerifiedContacts]:
         decoded = self._verify(authorization)
         user = self.repo.get_by_firebase_uid(decoded["uid"])
         if not user:
             raise HTTPException(status_code=401, detail="User not found. Please login first.")
         if not user["is_active"]:
             raise HTTPException(status_code=403, detail="Account is disabled")
-        return user
+        return user, self._verified_contacts(decoded, current=current_contacts)
+
+    def get_current_user(self, authorization: str) -> dict:
+        user, verified = self.get_current_user_with_contacts(authorization)
+        return serialize_profile(user, verified)
 
     def login_or_signup(self, authorization: str) -> dict:
         decoded = self._verify(authorization)
+        verified = self._verified_contacts(decoded, current=True)
         user = self.repo.create(
-            decoded["uid"], decoded.get("email"), decoded.get("name"),
-            decoded.get("phone_number"), decoded.get("picture"),
+            decoded["uid"], verified.email, decoded.get("name"),
+            verified.mobile_number, decoded.get("picture"),
         )
-        if not user["is_active"]:
+        if user is None or not user["is_active"]:
             raise HTTPException(status_code=403, detail="Account is disabled")
-        return user
+        return serialize_profile(user, verified)
