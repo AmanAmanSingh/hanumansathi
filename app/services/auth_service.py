@@ -74,11 +74,19 @@ class AuthService:
     ) -> tuple[dict, VerifiedContacts]:
         decoded = self._verify(authorization)
         user = self.repo.get_by_firebase_uid(decoded["uid"])
+        return self._require_active_user(user), self._verified_contacts(decoded, current=current_contacts)
+
+    @staticmethod
+    def _require_active_user(user: dict | None) -> dict:
         if not user:
             raise HTTPException(status_code=401, detail="User not found. Please login first.")
         if not user["is_active"]:
             raise HTTPException(status_code=403, detail="Account is disabled")
-        return user, self._verified_contacts(decoded, current=current_contacts)
+        return user
+
+    def get_chat_user(self, authorization: str) -> dict:
+        decoded = self._verify(authorization)
+        return self._require_active_user(self.repo.get_chat_identity(decoded["uid"]))
 
     def get_current_user(self, authorization: str) -> dict:
         user, verified = self.get_current_user_with_contacts(authorization)

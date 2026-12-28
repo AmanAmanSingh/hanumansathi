@@ -68,7 +68,7 @@ The OpenAI provider imports the Hanuman Ji devotional persona from [answer_guida
 
 System prompts live in [app/Prompts](app/Prompts), one Python module per scenario. Export new prompt constants from `app/Prompts/__init__.py` and import them with `from app.Prompts import ...`.
 
-The AI boundary accepts locale, category, conversation ID and recent turns, user-selected preferences, client version, timezone, safety flags, and retrieved passage/source/chunk/version identifiers. Credentials and unnecessary personal identifiers must not be passed as prompt metadata. The `Retriever` protocol provides the seam for future ingestion, embeddings, and vector search. `app/subscriptions/contracts.py` reserves a separate entitlement boundary for future plans and usage limits.
+The AI boundary accepts locale, category, conversation ID and recent turns, user-selected preferences, client version, timezone, safety flags, and retrieved passage/source/chunk/version identifiers. Chat auth loads the user's ID, first name and language preference. OpenAI can request additional profile fields through `get_my_profile`, a server-side tool bound to the authenticated user with a fixed field allowlist and a per-request cache. Tool calls and results are not saved as message metadata. Summaries may preserve the preferred first name. Credentials and unrelated personal identifiers must not be passed as prompt metadata. The `Retriever` protocol provides the seam for future ingestion, embeddings, and vector search. `app/subscriptions/contracts.py` reserves a separate entitlement boundary for future plans and usage limits.
 
 ### RAG scaffold (not yet wired to a live pipeline)
 

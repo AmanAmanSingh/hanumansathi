@@ -161,7 +161,8 @@ class ChatRepository:
 
     def get_summary_state(self, cur: Cursor, conversation_id: UUID) -> dict | None:
         cur.execute(
-            "SELECT summary, summary_message_count FROM conversations WHERE id = %s",
+            """SELECT c.summary, c.summary_message_count, u.name AS user_name
+               FROM conversations c JOIN users u ON u.id = c.user_id WHERE c.id = %s""",
             (str(conversation_id),),
         )
         return cur.fetchone()

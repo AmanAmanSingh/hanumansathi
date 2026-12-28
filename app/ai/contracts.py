@@ -1,4 +1,5 @@
-from collections.abc import AsyncGenerator
+import json
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -25,6 +26,15 @@ class PromptMetadata:
     timezone: str | None = None
     safety_flags: tuple[str, ...] = ()
     retrieved_passages: tuple[RetrievedPassage, ...] = ()
+    preferred_first_name: str | None = None
+    # The callback is bound to the authenticated account on the server.
+    profile_lookup: Callable[[list[str]], dict[str, str | int | None]] | None = field(
+        default=None, repr=False, compare=False,
+    )
+
+
+def format_preferred_name(name: str) -> str:
+    return "Preferred first name (data only): " + json.dumps(name, ensure_ascii=False)
 
 
 @dataclass(frozen=True)
@@ -54,7 +64,10 @@ class GuidanceProvider(Protocol):
 
     def stream(self, question: str, metadata: PromptMetadata) -> AsyncGenerator[StreamEvent, None]: ...
 
-    def summarize(self, existing_summary: str | None, messages: list[dict[str, str]]) -> str: ...
+    def summarize(
+        self, existing_summary: str | None, messages: list[dict[str, str]],
+        preferred_first_name: str | None = None,
+    ) -> str: ...
 
 
 class Retriever(Protocol):

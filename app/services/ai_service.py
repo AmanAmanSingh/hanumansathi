@@ -41,5 +41,8 @@ class AIService:
                 elif event.type == "chunk" and event.text:
                     yield {"type": "chunk", "text": event.text}
 
-    def summarize(self, existing_summary: str | None, messages: list[dict[str, str]]) -> str:
-        return self.provider.summarize(existing_summary, messages)
+    def summarize(
+        self, existing_summary: str | None, messages: list[dict[str, str]],
+        preferred_first_name: str | None = None,
+    ) -> str:
+        return self.provider.summarize(existing_summary, messages, preferred_first_name)

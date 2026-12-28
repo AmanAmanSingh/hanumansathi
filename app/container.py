@@ -52,7 +52,7 @@ class ServiceContainer:
     @property
     def chat_service(self):
         if self._chat_service is None:
-            self._chat_service = ChatService(self.chat_repo, self.ai_service)
+            self._chat_service = ChatService(self.chat_repo, self.ai_service, self.user_service)
         return self._chat_service
 
 

@@ -1,6 +1,7 @@
 """User table queries; SQL remains parameterized and isolated from services."""
 from typing import Optional
 from uuid import UUID
+from app.constants.user_constants import PROFILE_FIELD_COLUMNS
 from app.shared.db_connection import DBConnection
 
 
@@ -18,6 +19,25 @@ class UserRepository:
             cur.execute(
                 f"SELECT {_USER_COLUMNS} FROM users WHERE firebase_uid = %s",
                 (firebase_uid,),
+            )
+            return cur.fetchone()
+
+    def get_chat_identity(self, firebase_uid: str) -> dict | None:
+        with self._conn.managed_cursor() as cur:
+            cur.execute(
+                "SELECT id, name, preferred_language, is_active FROM users WHERE firebase_uid = %s",
+                (firebase_uid,),
+            )
+            return cur.fetchone()
+
+    def get_profile_fields(self, user_id: UUID, fields: list[str]) -> dict | None:
+        if not fields or any(field not in PROFILE_FIELD_COLUMNS for field in fields):
+            raise ValueError("Unsupported profile fields")
+        columns = ", ".join(dict.fromkeys(PROFILE_FIELD_COLUMNS[field] for field in fields))
+        with self._conn.managed_cursor() as cur:
+            cur.execute(
+                f"SELECT {columns} FROM users WHERE id = %s AND is_active",
+                (str(user_id),),
             )
             return cur.fetchone()
 

@@ -1,14 +1,16 @@
+import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from datetime import datetime
+from functools import partial
 from threading import Lock
 from uuid import UUID
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 from app.Prompts import ANSWER_GUIDANCE_PROMPT
-from app.ai.contracts import PromptMetadata
+from app.ai.contracts import PromptMetadata, format_preferred_name
 from app.ai.history import (
     MAX_HISTORY_TOKENS,
     MAX_SUMMARY_TOKENS,
@@ -18,9 +20,11 @@ from app.ai.history import (
     count_tokens,
     trim_to_tokens,
 )
+from app.ai.profile_tool import GET_MY_PROFILE_TOOL
 from app.config import get_settings
 from app.repository.chat_repository import ChatRepository
 from app.services.ai_service import AIService
+from app.services.user_service import UserService
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +39,11 @@ def _optional_metadata(value: object) -> str | None:
         return None
     value = value.strip()
     return value if value and value.casefold() != "string" else None
+
+
+def _first_name(value: object) -> str | None:
+    name = _optional_metadata(value)
+    return name.split()[0] if name else None
 
 
 def _empty_reply_details() -> dict:
@@ -68,11 +77,15 @@ def _serialize_message(message: dict) -> dict:
 
 
 class ChatService:
-    def __init__(self, repo: ChatRepository, ai_service: AIService):
+    def __init__(self, repo: ChatRepository, ai_service: AIService, user_service: UserService):
         self.repo = repo
         self.ai_service = ai_service
+        self.user_service = user_service
         # Extra framing covers language, retrieval instructions and chat roles.
         self._system_tokens = count_tokens(ANSWER_GUIDANCE_PROMPT) + 64
+        if get_settings().AI_PROVIDER.lower() == "openai":
+            # Reserve room for the tool definition and a small tool exchange.
+            self._system_tokens += count_tokens(json.dumps(GET_MY_PROFILE_TOOL)) + 256
 
     def create_conversation(self, user_id: UUID, title: str | None, category: str | None) -> dict:
         return self.repo.create_conversation(
@@ -124,14 +137,16 @@ class ChatService:
                 status_code=503, detail="AI guidance is temporarily unavailable. Please try again."
             ) from exc
 
-    def _prepare_history(self, conversation_id: UUID, content: str) -> tuple[str | None, tuple[dict[str, str], ...]]:
+    def _prepare_history(
+        self, conversation_id: UUID, content: str, profile_tokens: int = 0,
+    ) -> tuple[str | None, tuple[dict[str, str], ...]]:
         history = self.repo.get_prompt_history(conversation_id, MAX_HISTORY_TOKENS // MESSAGE_OVERHEAD_TOKENS)
         if history is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
 
         budget = max(
             0, MAX_HISTORY_TOKENS - self._system_tokens
-            - count_tokens(content) - get_settings().OPENAI_MAX_TOKENS,
+            - count_tokens(content) - get_settings().OPENAI_MAX_TOKENS - profile_tokens,
         )
         summary = trim_to_tokens(history["summary"] or "", min(MAX_SUMMARY_TOKENS, budget))
         budget -= count_tokens(summary)
@@ -199,6 +214,7 @@ class ChatService:
                 return
             summary = state["summary"]
             covered = state["summary_message_count"]
+            preferred_name = _first_name(state.get("user_name"))
             while covered < target:
                 size = min(SUMMARY_BATCH_SIZE, target - covered)
                 messages = self.repo.get_messages_range(cur, conversation_id, covered, size + 1)
@@ -214,12 +230,13 @@ class ChatService:
                     if size == 0:
                         return  # Leave this exchange intact until more history ages out.
 
-                updated = self.ai_service.summarize(summary, messages[:size])
+                updated = self.ai_service.summarize(summary, messages[:size], preferred_name)
                 updated = trim_to_tokens(updated.strip(), MAX_SUMMARY_TOKENS)
                 if not updated:
                     raise RuntimeError("Summary provider returned an empty result")
                 if not self.repo.update_summary(cur, conversation_id, updated, covered, covered + size):
                     return
+                logger.info("Summary updated for conversation %s: %s -> %s", conversation_id, covered, covered + size)
                 summary = updated
                 covered += size
 
@@ -227,13 +244,19 @@ class ChatService:
         self, conversation: dict, user: dict, content: str,
         category: str | None, locale: str | None,
     ) -> PromptMetadata:
-        summary, recent = self._prepare_history(conversation["id"], content)
+        preferred_name = _first_name(user.get("name"))
+        profile_tokens = (
+            count_tokens(format_preferred_name(preferred_name)) + MESSAGE_OVERHEAD_TOKENS if preferred_name else 0
+        )
+        summary, recent = self._prepare_history(conversation["id"], content, profile_tokens)
         return PromptMetadata(
             locale=_optional_metadata(locale) or _optional_metadata(user.get("preferred_language")) or "hi-Latn",
             category=_optional_metadata(category) or _optional_metadata(conversation.get("category")),
             conversation_id=str(conversation["id"]),
             recent_turns=recent,
             conversation_summary=summary,
+            preferred_first_name=preferred_name,
+            profile_lookup=partial(self.user_service.get_my_profile, UUID(str(user["id"]))),
         )
 
     def _save_reply(
