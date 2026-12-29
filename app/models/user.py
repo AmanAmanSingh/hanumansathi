@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import date, datetime, time
 from typing import Optional
 from uuid import UUID
 from pydantic import BaseModel
@@ -22,6 +22,8 @@ class User(BaseModel):
     interests: list[str] = []
     onboarding_completed: bool = False
     is_active: bool = True
+    is_deleted: bool = False
+    deleted_at: datetime | None = None
     created_at: str
     updated_at: str
 

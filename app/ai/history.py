@@ -7,11 +7,15 @@ import tiktoken
 
 from app.config import get_settings
 
-RECENT_MESSAGES = 12
-SUMMARY_BATCH_SIZE = 6
-MAX_HISTORY_TOKENS = 4000
+SUMMARY_TRIGGER_TOKENS = 3500
+SUMMARY_RETAIN_TOKENS = 2500
+SUMMARY_BATCH_TOKENS = 4000
 MAX_SUMMARY_TOKENS = 400
 MESSAGE_OVERHEAD_TOKENS = 4
+HISTORY_GAP_NOTICE = (
+    "Some older unsummarized messages do not fit in this request. "
+    "Use the available context; if missing details matter, ask the user to clarify them."
+)
 
 logger = logging.getLogger(__name__)
 

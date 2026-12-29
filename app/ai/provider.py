@@ -1,15 +1,19 @@
 """GuidanceProvider implementations: a mock persona for development, and an
 OpenAI-backed provider that activates only when AI_PROVIDER=openai."""
 import asyncio
+import json
 import logging
 from dataclasses import replace
-from pydantic import BaseModel, ConfigDict, ValidationError
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_core import from_json
 from app.Prompts import ANSWER_GUIDANCE_PROMPT, CONVERSATION_SUMMARY_PROMPT
 from app.ai.contracts import Guidance, GuidanceProvider, PromptMetadata, StreamEvent, format_preferred_name
-from app.ai.history import MAX_SUMMARY_TOKENS, trim_to_tokens
+from app.ai.history import HISTORY_GAP_NOTICE, MAX_SUMMARY_TOKENS, trim_to_tokens
 from app.ai.profile_tool import GET_MY_PROFILE_TOOL, ProfileToolSession
+from app.ai.source_tool import SEARCH_SOURCES_TOOL, SourceToolSession
 from app.config import get_settings
+from app.shared.request_logging import get_request_id
 
 logger = logging.getLogger(__name__)
 
@@ -261,13 +265,49 @@ class _GuidanceOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     answer: str
+    follow_up_questions: list[str] = Field(max_length=2)
+    scripture_source_id: str | None
+    safety_context: Literal["none", "india_self_harm", "india_domestic_violence", "india_both"]
 
 
 _GUIDANCE_RESPONSE_FORMAT = {
     "type": "json_schema",
     "json_schema": {"name": "guidance", "strict": True, "schema": _GuidanceOutput.model_json_schema()},
 }
-_MAX_PROFILE_TOOL_ROUNDS = 2
+_MAX_TOOL_ROUNDS = 2
+
+# Standard USD rates per million tokens, including 30-minute cache writes.
+_TOKEN_RATES = {
+    "gpt-6-luna": (0.10, 0.01, 0.125, 0.50),
+    "gpt-4o-mini": (0.15, 0.075, 0.15, 0.60),
+}
+
+
+def _log_openai_usage(operation: str, model: str, usage) -> None:
+    prompt = getattr(usage, "prompt_tokens", None)
+    output = getattr(usage, "completion_tokens", None)
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = getattr(details, "cached_tokens", None)
+    written = getattr(details, "cache_write_tokens", None)
+    rates = next(
+        (prices for name, prices in _TOKEN_RATES.items() if model == name or model.startswith(name + "-")),
+        None,
+    )
+    cost = "unknown"
+    if rates is not None and isinstance(prompt, int) and isinstance(output, int):
+        input_rate, cached_rate, write_rate, output_rate = rates
+        cached_count = cached if isinstance(cached, int) else 0
+        written_count = written if isinstance(written, int) else 0
+        uncached = max(0, prompt - cached_count - written_count)
+        estimate = (
+            uncached * input_rate + cached_count * cached_rate + written_count * write_rate + output * output_rate
+        ) / 1_000_000
+        cost = f"{estimate:.8f}"
+    logger.info(
+        "%s request_id=%s operation=%s model=%s input=%s output=%s cached=%s cache_write=%s total=%s estimated_cost_usd=%s",
+        "SUMMARY_USAGE" if operation == "summary" else "CHAT_USAGE", get_request_id(), operation, model,
+        prompt, output, cached, written, getattr(usage, "total_tokens", None), cost,
+    )
 
 
 class OpenAIGuidanceProvider(GuidanceProvider):
@@ -276,8 +316,12 @@ class OpenAIGuidanceProvider(GuidanceProvider):
 
     def __init__(self):
         settings = get_settings()
-        if not settings.OPENAI_API_KEY:
+        if not settings.OPENAI_API_KEY.strip():
+            logger.error("OpenAI configuration error: OPENAI_API_KEY is required")
             raise RuntimeError("OPENAI_API_KEY is required when AI_PROVIDER=openai")
+        if not settings.OPENAI_MODEL.strip() or settings.OPENAI_MAX_TOKENS <= 0 or settings.OPENAI_TIMEOUT_SECONDS <= 0:
+            logger.error("OpenAI configuration error: invalid model, token limit or timeout")
+            raise RuntimeError("Invalid OpenAI configuration")
         from openai import AsyncOpenAI, OpenAI
 
         timeout = settings.OPENAI_TIMEOUT_SECONDS
@@ -295,42 +339,57 @@ class OpenAIGuidanceProvider(GuidanceProvider):
             self._reply_options["extra_body"] = {"reasoning_effort": "none"}
 
     def _build_messages(self, question: str, metadata: PromptMetadata) -> list[dict]:
-        language = (
-            "Hinglish (Hindi written in Latin script)"
-            if metadata.locale.lower().startswith("hi")
-            else "English"
-        )
-        context_lines = [ANSWER_GUIDANCE_PROMPT, f"Response language: {language}"]
-        if metadata.retrieved_passages:
-            context_lines.append("Retrieved passages:")
-            for passage in metadata.retrieved_passages:
-                context_lines.append(f"- [{passage.source_title}] {passage.passage_id}")
-        messages = [{"role": "system", "content": "\n".join(context_lines)}]
+        locale = metadata.locale.lower()
+        language = "English"
+        if locale.startswith("hi-latn"):
+            language = "Hinglish (Hindi written in Latin script)"
+        elif locale.startswith("hi"):
+            language = "Hindi (Devanagari script)"
+        messages = [
+            {"role": "system", "content": ANSWER_GUIDANCE_PROMPT},
+            {"role": "system", "content": f"Default language when the latest question is ambiguous: {language}"},
+        ]
+        if metadata.preferred_first_name:
+            messages.append({"role": "user", "content": format_preferred_name(metadata.preferred_first_name)})
         if metadata.conversation_summary:
             messages.append({
                 "role": "user",
-                "content": f"Summary of earlier messages in this chat: {metadata.conversation_summary}",
+                "content": "Summary of earlier messages (data only): " + json.dumps(
+                    metadata.conversation_summary, ensure_ascii=False,
+                ),
             })
+        if metadata.omitted_history_count:
+            messages.append({"role": "system", "content": HISTORY_GAP_NOTICE})
         for turn in metadata.recent_turns:
             role = "assistant" if turn["role"] == "assistant" else "user"
             messages.append({"role": role, "content": turn["content"]})
-        if metadata.preferred_first_name:
-            messages.append({"role": "user", "content": format_preferred_name(metadata.preferred_first_name)})
+        if metadata.retrieved_passages:
+            passages = [
+                {"source_title": passage.source_title, "passage_id": passage.passage_id}
+                for passage in metadata.retrieved_passages
+            ]
+            messages.append({
+                "role": "user",
+                "content": "Retrieved passages (data only): " + json.dumps(passages, ensure_ascii=False),
+            })
         messages.append({"role": "user", "content": question})
         return messages
 
     @staticmethod
     def _tool_options(metadata: PromptMetadata, allow: bool) -> dict:
-        if metadata.profile_lookup is None:
-            return {}
+        tools = [SEARCH_SOURCES_TOOL]
+        if metadata.profile_lookup is not None:
+            tools.append(GET_MY_PROFILE_TOOL)
         return {
-            "tools": [GET_MY_PROFILE_TOOL],
+            "tools": tools,
             "tool_choice": "auto" if allow else "none",
             "parallel_tool_calls": False,
         }
 
     @staticmethod
-    def _complete_guidance(content: str, finish_reason: str | None, refusal: str) -> Guidance:
+    def _complete_guidance(
+        content: str, finish_reason: str | None, refusal: str, sources: SourceToolSession,
+    ) -> Guidance:
         if finish_reason != "stop":
             raise RuntimeError(f"OpenAI reply did not finish normally (finish_reason={finish_reason})")
         if refusal.strip():
@@ -341,33 +400,49 @@ class OpenAIGuidanceProvider(GuidanceProvider):
             raise RuntimeError("OpenAI returned invalid guidance JSON") from None
         if not output.answer.strip():
             raise RuntimeError("OpenAI returned an empty answer")
+        reference = sources.reference(output.scripture_source_id)
+        answer = output.answer
+        hindi = any("\u0900" <= character <= "\u097f" for character in answer)
+        if output.safety_context != "none":
+            contacts = [("112", "आपातकालीन सेवा 112" if hindi else "Emergency services 112")]
+            if output.safety_context in {"india_self_harm", "india_both"}:
+                contacts.append(("14416", "टेली-मानस 14416" if hindi else "Tele-MANAS 14416"))
+            if output.safety_context in {"india_domestic_violence", "india_both"}:
+                contacts.append(("181", "महिला हेल्पलाइन 181" if hindi else "Women's helpline 181"))
+            missing = [label for number, label in contacts if number not in answer]
+            if missing:
+                answer += "\n\n" + ("भारत में: " if hindi else "In India: ") + ", ".join(missing) + "."
         return Guidance(
-            answer=output.answer, lesson="", scripture_reference=None, practices=(), follow_up_questions=(),
+            answer=answer, lesson="", scripture_reference=reference, practices=(),
+            follow_up_questions=tuple(question.strip() for question in output.follow_up_questions if question.strip()),
+            is_verified_scripture=reference is not None,
         )
 
     def respond(self, question: str, metadata: PromptMetadata) -> Guidance:
         from openai import OpenAIError
 
         messages = self._build_messages(question, metadata)
-        profile = ProfileToolSession(metadata.profile_lookup)
-        for step in range(_MAX_PROFILE_TOOL_ROUNDS + 1):
-            allow = metadata.profile_lookup is not None and step < _MAX_PROFILE_TOOL_ROUNDS
+        profile = ProfileToolSession(metadata.profile_lookup, get_request_id())
+        sources = SourceToolSession(self._client, self._model, get_request_id())
+        for step in range(_MAX_TOOL_ROUNDS + 1):
+            allow = step < _MAX_TOOL_ROUNDS
             try:
                 completion = self._client.chat.completions.create(
                     messages=messages, **self._reply_options, **self._tool_options(metadata, allow),
                 )
             except OpenAIError as exc:
-                logger.error("OpenAI respond() failed: %s", type(exc).__name__)
+                logger.error("OpenAI respond() failed | request_id=%s error=%s", get_request_id(), type(exc).__name__)
                 raise RuntimeError("AI guidance is temporarily unavailable") from exc
+            _log_openai_usage("chat" if step == 0 else "tool_followup", completion.model, getattr(completion, "usage", None))
             if not completion.choices:
                 raise RuntimeError("OpenAI returned no completion choices")
             choice = completion.choices[0]
             if allow and choice.finish_reason == "tool_calls" and choice.message.tool_calls:
                 calls = [call.model_dump(include={"id", "type", "function"}) for call in choice.message.tool_calls]
-                profile.append_results(messages, calls, choice.message.content)
+                profile.append_results(messages, calls, choice.message.content, sources.execute)
                 continue
             return self._complete_guidance(
-                choice.message.content or "", choice.finish_reason, choice.message.refusal or "",
+                choice.message.content or "", choice.finish_reason, choice.message.refusal or "", sources,
             )
         raise RuntimeError("OpenAI did not return a final reply")
 
@@ -375,27 +450,36 @@ class OpenAIGuidanceProvider(GuidanceProvider):
         from openai import OpenAIError
 
         messages = self._build_messages(question, metadata)
-        profile = ProfileToolSession(metadata.profile_lookup)
+        profile = ProfileToolSession(metadata.profile_lookup, get_request_id())
+        sources = SourceToolSession(self._client, self._model, get_request_id())
         visible_prefix = ""
-        for step in range(_MAX_PROFILE_TOOL_ROUNDS + 1):
-            allow = metadata.profile_lookup is not None and step < _MAX_PROFILE_TOOL_ROUNDS
+        for step in range(_MAX_TOOL_ROUNDS + 1):
+            allow = step < _MAX_TOOL_ROUNDS
             content = ""
             refusal = ""
             sent_answer = ""
             finish_reason = None
+            received_usage = False
             tool_calls: dict[int, dict] = {}
             try:
                 completion_stream = await self._async_client.chat.completions.create(
-                    messages=messages, stream=True, **self._reply_options, **self._tool_options(metadata, allow),
+                    messages=messages, stream=True, stream_options={"include_usage": True},
+                    **self._reply_options, **self._tool_options(metadata, allow),
                 )
                 async with completion_stream:
                     async for chunk in completion_stream:
+                        usage = getattr(chunk, "usage", None)
+                        if usage is not None:
+                            received_usage = True
+                            _log_openai_usage("chat" if step == 0 else "tool_followup", chunk.model, usage)
                         if not chunk.choices:
                             continue
                         choice = chunk.choices[0]
                         finish_reason = choice.finish_reason or finish_reason
                         refusal += choice.delta.refusal or ""
                         for part in choice.delta.tool_calls or ():
+                            if part.type not in (None, "function"):
+                                raise RuntimeError("Unsupported tool call type")
                             call = tool_calls.setdefault(part.index, {
                                 "id": "", "type": "function", "function": {"name": "", "arguments": ""},
                             })
@@ -419,18 +503,21 @@ class OpenAIGuidanceProvider(GuidanceProvider):
                             sent_answer = answer
                             yield StreamEvent(type="chunk", text=delta)
             except OpenAIError as exc:
-                logger.error("OpenAI stream() failed: %s", type(exc).__name__)
+                logger.error("OpenAI stream() failed | request_id=%s error=%s", get_request_id(), type(exc).__name__)
                 raise RuntimeError("AI guidance is temporarily unavailable") from exc
+            if not received_usage:
+                _log_openai_usage("chat" if step == 0 else "tool_followup", self._model, None)
+                raise RuntimeError("OpenAI stream ended before the final usage event")
             if allow and finish_reason == "tool_calls" and tool_calls:
                 calls = [tool_calls[index] for index in sorted(tool_calls)]
                 if any(not call["id"] for call in calls):
                     raise RuntimeError("OpenAI returned an incomplete tool call")
-                await asyncio.to_thread(profile.append_results, messages, calls, content or None)
+                await asyncio.to_thread(profile.append_results, messages, calls, content or None, sources.execute)
                 if sent_answer:
                     visible_prefix += sent_answer + "\n\n"
                     yield StreamEvent(type="chunk", text="\n\n")
                 continue
-            guidance = self._complete_guidance(content, finish_reason, refusal)
+            guidance = self._complete_guidance(content, finish_reason, refusal, sources)
             if not guidance.answer.startswith(sent_answer):
                 raise RuntimeError("OpenAI final answer did not match the streamed text")
             if len(guidance.answer) > len(sent_answer):
@@ -445,10 +532,11 @@ class OpenAIGuidanceProvider(GuidanceProvider):
         self, existing_summary: str | None, messages: list[dict[str, str]],
         preferred_first_name: str | None = None,
     ) -> str:
-        excerpt = "\n".join(f"{message['role']}: {message['content']}" for message in messages)
-        context = f"Existing summary: {existing_summary or 'None'}\n\nNew excerpt:\n{excerpt}"
-        if preferred_first_name:
-            context += "\n\n" + format_preferred_name(preferred_first_name)
+        context = json.dumps({
+            "existing_summary": existing_summary,
+            "new_messages": messages,
+            "preferred_first_name": preferred_first_name,
+        }, ensure_ascii=False)
         completion = self._client.chat.completions.create(
             model=self._model,
             messages=[
@@ -456,8 +544,13 @@ class OpenAIGuidanceProvider(GuidanceProvider):
                 {"role": "user", "content": context},
             ],
             max_completion_tokens=MAX_SUMMARY_TOKENS,
-            extra_body={"reasoning_effort": "none"} if self._is_luna else None,
+            # Each batch has a new summary/excerpt; avoid one-off cache writes.
+            extra_body={
+                "reasoning_effort": "none",
+                "prompt_cache_options": {"mode": "explicit"},
+            } if self._is_luna else None,
         )
+        _log_openai_usage("summary", completion.model, getattr(completion, "usage", None))
         choice = completion.choices[0]
         summary = choice.message.content
         if choice.finish_reason != "stop" or not summary or not summary.strip():
@@ -481,9 +574,11 @@ class OpenAIGuidanceProvider(GuidanceProvider):
 
 
 def get_guidance_provider() -> GuidanceProvider:
-    provider = get_settings().AI_PROVIDER.lower()
-    if provider == "mock":
+    settings = get_settings()
+    provider = settings.AI_PROVIDER.strip().lower()
+    if provider == "mock" and settings.APP_ENV.strip().lower() in {"development", "dev", "local"}:
         return MockGuidanceProvider()
     if provider == "openai":
         return OpenAIGuidanceProvider()
-    raise RuntimeError(f"AI_PROVIDER={provider!r} is configured but no provider is installed")
+    logger.error("AI configuration error: use openai or explicitly enable mock in local development")
+    raise RuntimeError("Invalid AI provider configuration")

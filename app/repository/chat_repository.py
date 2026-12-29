@@ -1,5 +1,5 @@
 """SQL repository for conversations and chat messages."""
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional
@@ -15,8 +15,11 @@ class ChatRepository:
     def __init__(self, conn: DBConnection):
         self._conn = conn
 
-    def create_conversation(self, user_id: UUID, title: str, category: str | None) -> dict:
+    def create_conversation(self, user_id: UUID, title: str, category: str | None) -> dict | None:
         with self._conn.managed_cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE id = %s AND is_active AND NOT is_deleted FOR SHARE", (str(user_id),))
+            if cur.fetchone() is None:
+                return None
             cur.execute(
                 """INSERT INTO conversations (user_id, title, category)
                    VALUES (%s, %s, %s)
@@ -32,6 +35,8 @@ class ChatRepository:
                 cur.execute(
                     """SELECT id, user_id, title, category, created_at, updated_at
                        FROM conversations WHERE user_id = %s AND updated_at < %s
+                         AND (title <> 'New conversation' OR EXISTS (
+                             SELECT 1 FROM messages WHERE conversation_id = conversations.id))
                        ORDER BY updated_at DESC LIMIT %s""",
                     (str(user_id), before, limit),
                 )
@@ -39,6 +44,8 @@ class ChatRepository:
                 cur.execute(
                     """SELECT id, user_id, title, category, created_at, updated_at
                        FROM conversations WHERE user_id = %s
+                         AND (title <> 'New conversation' OR EXISTS (
+                             SELECT 1 FROM messages WHERE conversation_id = conversations.id))
                        ORDER BY updated_at DESC LIMIT %s""",
                     (str(user_id), limit),
                 )
@@ -84,8 +91,12 @@ class ChatRepository:
     def save_turn(
         self, conversation_id: UUID, user_id: UUID, content: str,
         assistant_content: str, response_data: dict, metadata: dict, auto_title: str,
+        *, before_commit: Callable[[], None] | None = None,
     ) -> dict | None:
         with self._conn.managed_cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE id = %s AND is_active AND NOT is_deleted FOR SHARE", (str(user_id),))
+            if cur.fetchone() is None:
+                return None
             # Serialize appends so the summary count refers to a stable prefix.
             cur.execute(
                 "SELECT title FROM conversations WHERE id = %s AND user_id = %s FOR NO KEY UPDATE",
@@ -103,6 +114,8 @@ class ChatRepository:
                 (auto_title if conversation["title"] == "New conversation" else conversation["title"],
                  str(conversation_id)),
             )
+            if before_commit is not None:
+                before_commit()  # Any exception rolls back the entire turn.
             return {"user_message": user_message, "assistant_message": assistant_message}
 
     @staticmethod
@@ -162,7 +175,8 @@ class ChatRepository:
     def get_summary_state(self, cur: Cursor, conversation_id: UUID) -> dict | None:
         cur.execute(
             """SELECT c.summary, c.summary_message_count, u.name AS user_name
-               FROM conversations c JOIN users u ON u.id = c.user_id WHERE c.id = %s""",
+               FROM conversations c JOIN users u ON u.id = c.user_id
+               WHERE c.id = %s AND u.is_active AND NOT u.is_deleted""",
             (str(conversation_id),),
         )
         return cur.fetchone()
@@ -180,7 +194,8 @@ class ChatRepository:
     ) -> bool:
         cur.execute(
             """UPDATE conversations SET summary = %s, summary_message_count = %s
-               WHERE id = %s AND summary_message_count = %s""",
+               WHERE id = %s AND summary_message_count = %s
+                 AND EXISTS (SELECT 1 FROM users WHERE id = conversations.user_id AND is_active AND NOT is_deleted)""",
             (summary, new_count, str(conversation_id), previous_count),
         )
         return cur.rowcount == 1

@@ -17,7 +17,7 @@ class UserRepository:
     def get_by_firebase_uid(self, firebase_uid: str) -> Optional[dict]:
         with self._conn.managed_cursor() as cur:
             cur.execute(
-                f"SELECT {_USER_COLUMNS} FROM users WHERE firebase_uid = %s",
+                f"SELECT {_USER_COLUMNS} FROM users WHERE firebase_uid = %s AND NOT is_deleted",
                 (firebase_uid,),
             )
             return cur.fetchone()
@@ -25,7 +25,7 @@ class UserRepository:
     def get_chat_identity(self, firebase_uid: str) -> dict | None:
         with self._conn.managed_cursor() as cur:
             cur.execute(
-                "SELECT id, name, preferred_language, is_active FROM users WHERE firebase_uid = %s",
+                "SELECT id, name, preferred_language, is_active FROM users WHERE firebase_uid = %s AND NOT is_deleted",
                 (firebase_uid,),
             )
             return cur.fetchone()
@@ -36,7 +36,7 @@ class UserRepository:
         columns = ", ".join(dict.fromkeys(PROFILE_FIELD_COLUMNS[field] for field in fields))
         with self._conn.managed_cursor() as cur:
             cur.execute(
-                f"SELECT {columns} FROM users WHERE id = %s AND is_active",
+                f"SELECT {columns} FROM users WHERE id = %s AND is_active AND NOT is_deleted",
                 (str(user_id),),
             )
             return cur.fetchone()
@@ -44,7 +44,7 @@ class UserRepository:
     def get_by_id(self, user_id: UUID) -> Optional[dict]:
         with self._conn.managed_cursor() as cur:
             cur.execute(
-                f"SELECT {_USER_COLUMNS} FROM users WHERE id = %s",
+                f"SELECT {_USER_COLUMNS} FROM users WHERE id = %s AND NOT is_deleted",
                 (str(user_id),),
             )
             return cur.fetchone()
@@ -59,7 +59,7 @@ class UserRepository:
                      phone = COALESCE(EXCLUDED.phone, users.phone),
                      photo_url = COALESCE(EXCLUDED.photo_url, users.photo_url),
                      updated_at = NOW()
-                   WHERE users.is_active
+                   WHERE users.is_active AND NOT users.is_deleted
                    RETURNING {_USER_COLUMNS}""",
                 (firebase_uid, email, name, phone, photo_url),
             )
@@ -79,8 +79,19 @@ class UserRepository:
         with self._conn.managed_cursor() as cur:
             cur.execute(
                 f"""UPDATE users SET {assignments}, updated_at = NOW()
-                    WHERE id = %s
+                    WHERE id = %s AND is_active AND NOT is_deleted
                     RETURNING {_USER_COLUMNS}""",
                 values,
             )
             return cur.fetchone()
+
+    def soft_delete(self, firebase_uid: str) -> bool:
+        with self._conn.managed_cursor() as cur:
+            cur.execute(
+                """UPDATE users SET is_deleted = TRUE, is_active = FALSE,
+                          deleted_at = COALESCE(deleted_at, NOW()),
+                          updated_at = CASE WHEN is_deleted THEN updated_at ELSE NOW() END
+                   WHERE firebase_uid = %s RETURNING id""",
+                (firebase_uid,),
+            )
+            return cur.fetchone() is not None

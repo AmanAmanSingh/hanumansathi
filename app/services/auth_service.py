@@ -88,6 +88,9 @@ class AuthService:
         decoded = self._verify(authorization)
         return self._require_active_user(self.repo.get_chat_identity(decoded["uid"]))
 
+    def get_verified_uid(self, authorization: str) -> str:
+        return self._verify(authorization)["uid"]
+
     def get_current_user(self, authorization: str) -> dict:
         user, verified = self.get_current_user_with_contacts(authorization)
         return serialize_profile(user, verified)

@@ -28,7 +28,7 @@ Migration history is split into individual revisions under `migrations/versions`
 ## API routes
 
 - `POST /api/v1/auth/session`, `GET /api/v1/auth/me`
-- `GET /api/v1/users/me`, `PATCH /api/v1/users/me`
+- `GET /api/v1/users/me`, `PATCH /api/v1/users/me`, `DELETE /api/v1/users/me`
 - `POST /api/v1/chat/conversations`, `GET /api/v1/chat/conversations`
 - `GET /api/v1/chat/conversations/{id}`, `PATCH /api/v1/chat/conversations/{id}` (rename), `DELETE /api/v1/chat/conversations/{id}`
 - `POST /api/v1/chat/conversations/{id}/messages` (non-streaming)
@@ -38,7 +38,11 @@ Profile PATCH accepts `full_name` (legacy `name`), `gender`, `date_of_birth` (`Y
 
 To add or change a contact, use Firebase email verification or phone OTP and link/update the credential on the same Firebase user in iOS. Refresh the ID token, then call the profile PATCH or `/api/v1/auth/session` to sync the verified contact. Profile responses include `email_verified` and `mobile_number_verified`; an existing unverified contact is not marked verified. A later auth session can restore the verified Firebase contact after its local copy has been cleared.
 
-Responses use the `{message, data, detail}` envelope used in IntelliCare. OpenAI generates the conversational answer. The API keeps `lesson`, `practices`, `follow_up_questions`, `scripture_reference`, and `is_verified_scripture` with empty or false defaults. The answer is stored in the message's `content` and exposed as `response_data.answer` for existing clients.
+Responses use the `{message, data, detail}` envelope used in IntelliCare. The answer is stored in `messages.content` and exposed as `response_data.answer`. `lesson` remains `""`, `practices` remains `[]`, and `follow_up_questions` contains zero to two relevant questions. `scripture_reference` is `null` or an object with `title`, `reference`, and `verse`. `is_verified_scripture` is true only for a cited passage from the checked library.
+
+### Account deletion
+
+`DELETE /api/v1/users/me` verifies the Firebase ID token and returns HTTP 204, including on repeat requests for an already deleted account. Migration `0009_user_soft_delete` adds `is_deleted` and `deleted_at`. The account is disabled immediately in the backend; its Firebase identity, profile, conversations and messages are retained. Normal queries exclude deleted users, and signing in with the same UID cannot reactivate the account. Permanent deletion will require a separate authorized purge workflow covering related data, Firebase identities and backups, with a defined retention period and applicable deletion obligations. No automatic purge or retention deadline is currently implemented.
 
 ### Streaming chat (`POST /api/v1/chat/stream`)
 
@@ -48,19 +52,19 @@ Response is `text/event-stream` with these events, in order:
 - `conversation` — `{id, title}`, sent when the conversation is resolved.
 - `chunk` — `{text}`, repeated for each answer delta.
 - `done` — `{user_message, assistant_message, interrupted}`, sent once both messages are committed. A completed turn has `interrupted: false`.
-- `error` — `{detail}`, sent if generation or persistence fails. Treat streamed chunks as provisional until `done`. An incomplete reply is never saved as a completed turn.
+- `error` — `{"detail": "Something went wrong. Please try again."}`, sent if generation or persistence fails. Treat streamed chunks as provisional until `done`. On disconnection, retry using the conversation ID; unsaved default-title conversations are hidden from the conversation list. SSE timestamps use ISO 8601.
 
 ### Chat history and context
 
-For each conversation, the AI receives the system prompt, the stored summary, recent original messages, and the current question. The window aims to keep the latest 12 messages and can include more when they fit. It uses `tiktoken` for text counts and reserves room for the system prompt and reply within the 4,000 token budget.
+For each conversation, the AI receives the system prompt, the stored summary, recent original messages, and the current question. `AI_INPUT_TOKEN_BUDGET=6000` covers the estimated input, including tool definitions and tool exchange reserve. `AI_HISTORY_TOKEN_BUDGET=4000` caps original history. The output allowance is reserved separately against the model context window, which can be overridden with `OPENAI_CONTEXT_WINDOW_TOKENS`. If unsummarized messages cannot fit, the prompt and diagnostic logs explicitly indicate the gap while PostgreSQL retains the originals.
 
-Older messages are summarized in background batches of about six and merged into a summary capped at 400 tokens. Replies use the last saved summary while that work runs. Successful batches update the summary and its message count together. Summarization keeps the original history in PostgreSQL.
+Background summarization triggers when estimated unsummarized history reaches 3,500 tokens or earlier under context pressure. It retains roughly 2,500 tokens of the newest original exchanges, merges only aged-out complete exchanges with the prior summary, and caps the resulting summary at 400 tokens. The job is queued after a successful turn, and larger backlogs are processed in token-sized batches. Replies use the last saved summary while work runs. Successful batches update the summary and its message count together. Original messages remain in PostgreSQL.
 
 See the [chat API guide](docs/chat-api-guide.md) for endpoint examples and context window details.
 
 ## AI provider
 
-Set `AI_PROVIDER=mock` (default) for deterministic, category-aware persona responses with simulated streaming — no external calls. Set `AI_PROVIDER=openai` plus `OPENAI_API_KEY` and `OPENAI_MODEL` to use the OpenAI Chat Completions API instead; no other code change is needed. The `openai` SDK is imported lazily, so it is never required when running in mock mode.
+Set `AI_PROVIDER=openai` (default) plus `OPENAI_API_KEY` and `OPENAI_MODEL` to use the OpenAI Chat Completions API. For local development, explicitly set `APP_ENV=development` and `AI_PROVIDER=mock` for deterministic persona responses with simulated streaming. The `openai` SDK is imported lazily, so it is never required when running in mock mode.
 
 The OpenAI provider imports the Hanuman Ji devotional persona from [answer_guidance.py](app/Prompts/answer_guidance.py). It asks for warm, personal guidance grounded in authentic incidents and a clear distinction between the assistant and Hanuman Ji.
 
@@ -72,7 +76,7 @@ The AI boundary accepts locale, category, conversation ID and recent turns, user
 
 ### RAG scaffold (not yet wired to a live pipeline)
 
-Migration `0006_scripture_passages` adds the `vector` extension and a `scripture_passages` table (`VECTOR(1536)` embeddings, matching OpenAI's `text-embedding-3-small`/`text-embedding-ada-002` dimensions). `app/repository/scripture_repository.py` provides nearest-neighbour search and upsert; `app/ai/retriever.py` provides `NullRetriever` (current default behavior, returns no passages) and `PgVectorRetriever` (ready to activate once an embedding function and ingested content exist). Nothing calls these yet — no ingestion pipeline exists — so `AI_PROVIDER=openai` answers stay ungrounded (`is_verified_scripture=False`) until retrieval is wired in.
+Migration `0006_scripture_passages` adds the `vector` extension and a `scripture_passages` table for a future larger ingestion pipeline. The live `search_sources` tool uses the starter, source-checked library in `app/ai/source_tool.py`. A local `scripture` lookup has no web access; `scripture_web` and `web` allow one on-demand OpenAI web search per chat request for specific scripture research or current public facts. Only retrieved library passages can set `is_verified_scripture=true`; web citations can appear in the answer without claiming library verification.
 
 ## Migrations
 

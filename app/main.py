@@ -9,12 +9,13 @@ from fastapi.responses import JSONResponse
 from app.api import router
 from app.config import get_settings
 from app.shared.db_connection import DBConnection
-from app.shared.request_logging import log_requests
+from app.shared.request_logging import AccessLogPrivacyFilter, log_requests
 
 settings = get_settings()
 log_format = "%(asctime)s %(levelname)s %(name)s %(message)s"
 logging.basicConfig(level=settings.LOG_LEVEL.upper(), format=log_format)
 logger = logging.getLogger(__name__)
+logging.getLogger("uvicorn.access").addFilter(AccessLogPrivacyFilter())
 app_logger = logging.getLogger("app")
 app_logger.setLevel(settings.LOG_LEVEL.upper())
 app_logger.propagate = False
@@ -84,11 +85,13 @@ app.middleware("http")(log_requests)
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     duration_ms = getattr(request.state, "request_duration_ms", 0.0)
-    logger.exception(
-        "API REQUEST FAILED | %s | %s | Status: 500 | Duration: %.2f ms",
+    logger.error(
+        "API REQUEST FAILED | request_id=%s | %s | %s | Status: 500 | Duration: %.2f ms | error=%s",
+        getattr(request.state, "log_request_id", "unavailable"),
         request.method,
-        request.url.path,
+        getattr(request.scope.get("route"), "path", "<unmatched>"),
         duration_ms,
+        type(exc).__name__,
     )
     return JSONResponse(
         status_code=500,

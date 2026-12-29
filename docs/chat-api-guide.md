@@ -31,6 +31,8 @@ Use kab: Chat history/sidebar screen (jaisa ChatGPT ka thread list) dikhana.
 
 Params: `limit` (1-100, default 30), `before` (pagination cursor, optional).
 
+Empty default-title conversations are hidden from this list. A conversation ID received during a failed stream can still be reused to retry.
+
 Flow: `ChatService.list_conversations` → `ChatRepository.list_conversations` → `SELECT FROM conversations WHERE user_id=%s ORDER BY updated_at DESC`.
 
 ---
@@ -84,11 +86,7 @@ Payload:
 ```
 `category`/`locale` optional.
 
-Flow: `ChatService.send_message` →
-1. `ChatRepository.add_message` (role=`user`) → `INSERT INTO messages`
-2. `AIService.respond` → provider (mock/openai) se poora answer
-3. `ChatRepository.add_message` (role=`assistant`) → `INSERT INTO messages`
-4. `ChatRepository.touch_conversation` → `UPDATE conversations` (title auto-set if it was "New conversation", `updated_at` bumped)
+Flow: `ChatService.send_message` → `AIService.respond` → `ChatRepository.save_turn`. The complete user and assistant messages and conversation title update commit in one transaction.
 
 Response: `{"user_message": {...}, "assistant_message": {...}}`.
 
@@ -109,13 +107,15 @@ SSE events (order wise):
 1. `event: conversation` → `{id, title}` — naya/existing conversation confirm hota hai (DB mein abhi kuch save nahi hua, sirf conversation confirm hua).
 2. `event: chunk` (multiple times) → `{text}` — AI answer ka ek-ek part.
 3. `event: done` → `{user_message, assistant_message, interrupted}` — tabhi aata hai jab AI ka answer mil jaata hai; user ka message aur AI ka reply dono ek saath, isi event par, DB mein save hote hain.
-4. `event: error` → `{detail}` — AI fail hua (done ki jagah aayega). Is case mein **kuch bhi save nahi hota** — user ka sawal bhi nahi, AI ka reply bhi nahi. Isliye DB mein kabhi aisa row nahi milega jisme sawal ho par uska jawab na ho.
+4. `event: error` → `{"detail": "Something went wrong. Please try again."}` — AI fail hua (done ki jagah aayega). Is case mein user ka sawal aur AI ka reply save nahi hote.
 
 Flow: `api/chat.py` pehle `ChatService.resolve_conversation` call karta hai (naya create ya ownership check — yeh StreamingResponse shuru hone se PEHLE hota hai, isliye galat conversation_id pe clean 404 milta hai, broken stream nahi). Fir `ChatService.stream_message`:
 1. `AIService.stream` → provider se chunk-by-chunk text (abhi tak DB mein kuch save nahi hua)
 2. A complete reply is validated, then `ChatRepository.save_turn` saves both messages and updates the conversation in one transaction.
 
 Treat chunks as provisional until `done`. A cutoff, invalid response, or disconnect during generation leaves the incomplete turn unsaved.
+
+`created_at` uses ISO 8601 timestamps with `T`. Assistant `response_data` retains the existing keys. `lesson` is `""`, `practices` is `[]`, and `follow_up_questions` contains zero to two questions only when useful. A verified `scripture_reference` contains `title`, `reference`, and `verse`; otherwise it is `null` and `is_verified_scripture` is `false`.
 
 ---
 
@@ -129,6 +129,6 @@ Treat chunks as provisional until `done`. A cutoff, invalid response, or disconn
 
 ## AI ko conversation history kaise milti hai (context window)
 
-- The prompt includes the stored summary, recent original messages, and the current question. The window can keep more than 12 messages when they fit the 4,000-token budget. It uses `tiktoken` for text and reserves room for chat framing and the reply.
-- Older messages are summarized in background batches of about six and merged into a summary capped at 400 tokens. Token pressure can trigger an earlier batch. The updated summary is available to later requests.
+- The prompt includes the stored summary, recent original messages, and current question. The configurable input target is 6,000 tokens, with up to 4,000 for original history and 400 for summary. The system prompt, tools, question, and framing count toward input; the output allowance is reserved separately against model context capacity. When older unsummarized messages cannot fit, the prompt and logs indicate the temporary gap.
+- Background summarization is triggered at roughly 3,500 unsummarized history tokens, or earlier if the available context is smaller. After a successful turn, only the oldest complete exchanges needed to retain roughly 2,500 recent original tokens are merged into the summary, capped at 400 tokens. A large backlog is processed in token-sized batches. The updated summary is available to later requests.
 - A successful batch updates `conversations.summary` and `summary_message_count` together. Original messages stay in PostgreSQL. Failed or interrupted jobs can be picked up on later requests.

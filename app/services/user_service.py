@@ -1,9 +1,12 @@
+import logging
 from datetime import date, time
 from uuid import UUID
 from fastapi import HTTPException
 from app.constants.user_constants import PROFILE_FIELD_COLUMNS
 from app.models.user import VerifiedContacts, serialize_profile
 from app.repository.user_repository import UserRepository
+
+logger = logging.getLogger(__name__)
 
 
 class UserService:
@@ -12,6 +15,11 @@ class UserService:
 
     def get_profile(self, user_id: UUID) -> dict | None:
         return self.repo.get_by_id(user_id)
+
+    def delete_account(self, firebase_uid: str) -> None:
+        if not self.repo.soft_delete(firebase_uid):
+            raise HTTPException(status_code=404, detail="Account not found")
+        logger.info("Account soft deletion completed")
 
     def get_my_profile(self, user_id: UUID, fields: list[str]) -> dict[str, str | int | None]:
         row = self.repo.get_profile_fields(user_id, fields)

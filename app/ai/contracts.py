@@ -31,6 +31,7 @@ class PromptMetadata:
     profile_lookup: Callable[[list[str]], dict[str, str | int | None]] | None = field(
         default=None, repr=False, compare=False,
     )
+    omitted_history_count: int = 0
 
 
 def format_preferred_name(name: str) -> str:
